@@ -1,5 +1,7 @@
 github.com/Medium1992/utls v0.0.0-20261114100338-6953ee5a2742 h1:ArHDrBW8Fz2orIaCxelSojcD6I/MwjtyOGgLckZSB7A=
 github.com/Medium1992/utls v0.0.0-20261114100338-6953ee5a2742/go.mod h1:rc/ctWeKlh9LSk5k90KlSPcwF7P6D31mn/9GI2NAfBI=
+github.com/Medium1992/utls v1.8.3-xray-a13c59f-ff156.0.20261116230501-18007aed8773 h1:u4PcpyYP4ibvjp6EBZIwPWzDB0ZqtFWMguNpmPTZLF4=
+github.com/Medium1992/utls v1.8.3-xray-a13c59f-ff156.0.20261116230501-18007aed8773/go.mod h1:rc/ctWeKlh9LSk5k90KlSPcwF7P6D31mn/9GI2NAfBI=
 github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e h1:5mgtR5gwIgBKMiGI1QdXldZZ+SNor06Nbu1wCBulQBg=
 github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e/go.mod h1:x7qxEvX6MCVtDuBKHj3E+88+BtrbEMuAL5qGUKItjW8=
 github.com/bufbuild/protocompile v0.14.1 h1:iA73zAf/fyljNjQKwYzUHD6AD4R8KMasmwa/FBatYVw=
