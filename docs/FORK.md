@@ -395,6 +395,13 @@ guard it.
   `h2flow_matrix_model_test.go` (Chromium with and without its 5s credit
   timer, Firefox and Go readers over 21 scenarios),
   `h2flow_mixed_credit_test.go` and `h2flow_ended_bodies_test.go`.
+  A client that credits as it reads (four stream credits in a row under
+  64 KiB, each within 1s of the last, and none of 256 KiB or more, as
+  Go's x/net) holds what it holds unread: it gets no reserve, raises or
+  trickles for stopped downloads, and holds three budgets at most a
+  connection. Readers keep the whole budget while stopped downloads hold
+  up to two, less from two to three, a frame at three. Covered by
+  `h2flow_small_step_test.go`.
   `transport/internet/splithttp/BASELINE.md` holds its benchmarks and gates.
   Covered by the `h2flow*_test.go` tests and
   `common/singmux/xhttp_flow_verify_integration_test.go`.
