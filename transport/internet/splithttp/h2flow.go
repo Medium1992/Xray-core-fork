@@ -443,6 +443,11 @@ type flowWindow struct {
 	// its window for Chromium, 4 MiB for Firefox, as little as it reads
 	// for x/net.
 	creditLevel int64
+	// steps counts the download's credits in a row each smaller than
+	// flowSmallCredit and within flowStepGap of the one before, up to
+	// flowStepRun: a reader that returns credit as it reads, see
+	// noteStep.
+	steps int8
 	// creditedAt is when its reader last returned credit, until a download
 	// stopped at its credit level got its one trickle flowCreditTimer past
 	// it.
@@ -769,6 +774,15 @@ type flowConn struct {
 	lastPing   time.Time
 
 	incremental bool
+	// smallStep: a download's reader returned credit in small steps as it
+	// read (x/net, every 4 KiB read), flowStepRun times in a row, and no
+	// download returned flowBulkCredit or more at once. What such a client
+	// holds is what it has not read: a download quiet over a guard round
+	// stopped reading, and the client may hold three budgets, see
+	// clientLimit. bulkStep: one did, as Chromium and Firefox return
+	// it at half or more of their window; the client is never smallStep
+	// again.
+	smallStep, bulkStep bool
 	guard       *time.Timer
 	guardProbe  bool
 	// guardArmed says the guard is set to fire for a stream that waits, at
@@ -1578,6 +1592,14 @@ func (c *flowConn) totalHolds() int64 {
 // share the budget; those that went quiet hold the rest. 16 MiB with the
 // defaults and Go's 4 MiB stream window.
 func (c *flowConn) clientLimit() int64 {
+	if c.smallStep && c.sendWindow > 0 {
+		// Credit comes back as the client reads, so what it holds is in its
+		// memory, or will be once its reader stops: what readers have in
+		// flight, as much as the guard learns of a stop a round trip late.
+		// Readers keep the whole budget while those that stopped hold up to
+		// two, and ever less past that.
+		return 3 * c.sendWindow
+	}
 	reserve := max(c.sendWindow, int64(c.clientInit))
 	return c.sendWindow + 3*reserve
 }
@@ -1849,6 +1871,45 @@ const flowGuardIdleMax = 5 * time.Second
 // window once this long went by since it last did, at its next read.
 const flowCreditTimer = 5 * time.Second
 
+const (
+	// flowStepGap is the most between two small credits of a download for
+	// them to be in a row: a reader that returns credit as it reads, not
+	// Chromium's timer.
+	flowStepGap = time.Second
+	// flowStepRun is how many small credits in a row make a client
+	// smallStep.
+	flowStepRun = 4
+	// flowBulkCredit is the least credit at once that makes a client
+	// bulkStep: Chromium returns half its 6 MiB window, Firefox 4 MiB,
+	// where a reader that returns credit as it reads (x/net) returns what
+	// one read took, now and then a few frames.
+	flowBulkCredit = 256 << 10
+)
+
+// noteStep notes how a download's reader returns credit, before its
+// creditedAt moves on to now: inc at once, or in small steps as it reads.
+func (c *flowConn) noteStep(s *flowStream, inc int64, now time.Time) {
+	switch {
+	case inc >= flowBulkCredit:
+		s.down.steps = 0
+		c.bulkStep, c.smallStep = true, false
+		return
+	case inc >= flowSmallCredit:
+		// A few frames read at once: neither.
+		return
+	}
+	if last := s.down.creditedAt; last.IsZero() || now.Sub(last) > flowStepGap {
+		s.down.steps = 1
+		return
+	}
+	if s.down.steps < flowStepRun {
+		s.down.steps++
+	}
+	if s.down.steps >= flowStepRun && !c.bulkStep {
+		c.smallStep = true
+	}
+}
+
 // quietRounds is how many guard rounds s lived through whole without
 // returning credit, and whether one was counted since its last credit.
 func (w *flowWindow) quietRounds() (int, bool) {
@@ -2013,6 +2074,11 @@ func (c *flowConn) unstick(now time.Time, out []byte) []byte {
 			parked = append(parked, s)
 		}
 	}
+	if c.smallStep {
+		// A reader that returns credit as it reads and returned none over a
+		// round stopped: nothing more brings it on.
+		nudged = nudged[:0]
+	}
 	for _, s := range parked {
 		c.park(s)
 	}
@@ -2076,7 +2142,7 @@ func (c *flowConn) unstick(now time.Time, out []byte) []byte {
 			grown *= 2
 		}
 		s.down.cap = int32(min(int64(c.down.max), max(grown, point)))
-		raise := s.down.parked && c.sendWindow > 0
+		raise := s.down.parked && c.sendWindow > 0 && !c.smallStep
 		// What the download itself could take: its window and cap, and no
 		// further than where its reader returned credit before, once that is
 		// known.
@@ -2114,6 +2180,12 @@ func (c *flowConn) unstick(now time.Time, out []byte) []byte {
 			s.down.stuckSince = time.Time{}
 			c.forwardDown(s, rel)
 			out = appendWindowUpdate(out, id, rel)
+		case s.down.parked && c.smallStep:
+			// Parked for a client whose readers return credit as they read:
+			// stopped until its own credit.
+			s.down.stopped = true
+			s.down.waiting = time.Time{}
+			s.down.stuckSince = time.Time{}
 		case raise && own <= 0:
 			// Raised as far as it goes and nothing came back.
 			s.down.stopped = true
@@ -2441,6 +2513,7 @@ func (r *flowReader) control(f h2Frame, header, payload, out []byte) []byte {
 		now := c.fedNow()
 		held := int64(c.clientShown) + s.downForwarded - s.down.returned
 		s.down.creditLevel = max(s.down.creditLevel, held)
+		c.noteStep(s, inc, now)
 		s.down.creditedAt = now
 		s.down.returned += inc
 		// Credit for an ended download's body, its stream still open for the
