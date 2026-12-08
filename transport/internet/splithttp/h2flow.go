@@ -773,9 +773,9 @@ type flowConn struct {
 	// smallStep: a download's reader returned credit in small steps as it
 	// read (x/net, every 4 KiB read), flowStepRun times in a row, and no
 	// download returned flowBulkCredit or more at once. What such a client
-	// holds is what it has not read: a download quiet over a guard round
-	// stopped reading, and the client may hold three budgets, see
-	// clientLimit. bulkStep: one did, as Chromium and Firefox return
+	// holds is what it has not read, and it may hold three budgets, see
+	// clientLimit; a download quiet over a guard round that made such a run
+	// itself stopped reading, see readsInSteps. bulkStep: one did, as Chromium and Firefox return
 	// it at half or more of their window; the client is never smallStep
 	// again.
 	smallStep, bulkStep bool
@@ -1582,15 +1582,20 @@ func (c *flowConn) totalHolds() int64 {
 // whatever its downloads: the budget and three reserves (a budget or one
 // window of the client's, whichever is more). Downloads that return credit
 // share the budget; those that went quiet hold the rest. 16 MiB with the
-// defaults and Go's 4 MiB stream window.
+// defaults and Go's 4 MiB stream window. A smallStep client holds what it
+// has not read, so three budgets at most (12 MiB), or the budget and one
+// window of the client's where that is more.
 func (c *flowConn) clientLimit() int64 {
 	if c.smallStep && c.sendWindow > 0 {
 		// Credit comes back as the client reads, so what it holds is in its
 		// memory, or will be once its reader stops: what readers have in
 		// flight, as much as the guard learns of a stop a round trip late.
 		// Readers keep the whole budget while those that stopped hold up to
-		// two, and ever less past that.
-		return 3 * c.sendWindow
+		// two, and ever less past that. A budget under half the client's
+		// window still leaves one download room to get to it, should the
+		// client credit at half its window after all (Chromium's timer
+		// credits, delivered together, look like small steps).
+		return max(3*c.sendWindow, c.sendWindow+int64(c.clientInit))
 	}
 	reserve := max(c.sendWindow, int64(c.clientInit))
 	return c.sendWindow + 3*reserve
@@ -1875,13 +1880,35 @@ const (
 	flowBulkCredit = 256 << 10
 )
 
+// readsInSteps is whether s, quiet over a guard round, stopped reading: the
+// client credits as it reads and so did s, a run of small credits of its
+// own. Such a download gets no raises until its own credit, and its
+// trickles are a frame. One that never made such a run may be a reader
+// that credits only at half its window: the connection's other credit says
+// nothing of it (Chromium's timer credits on a quiet stream, delivered
+// together after a stall, look like a run), so it is raised as before.
+func (c *flowConn) readsInSteps(s *flowStream) bool {
+	return c.smallStep && s.down.steps >= flowStepRun
+}
+
 // noteStep notes how a download's reader returns credit, before its
 // creditedAt moves on to now: inc at once, or in small steps as it reads.
 func (c *flowConn) noteStep(s *flowStream, inc int64, now time.Time) {
 	switch {
 	case inc >= flowBulkCredit:
 		s.down.steps = 0
+		was := c.smallStep
 		c.bulkStep, c.smallStep = true, false
+		if was {
+			// Downloads stopped as readers that credit as they read are
+			// raised again, as any parked one.
+			for _, t := range c.streams {
+				if t.down.parked && t.down.stopped && !t.serverDone {
+					t.down.stopped = false
+					c.armGuard(t)
+				}
+			}
+		}
 		return
 	case inc >= flowSmallCredit:
 		// A few frames read at once: neither.
@@ -2042,11 +2069,15 @@ func (c *flowConn) unstick(now time.Time, out []byte) []byte {
 		owed := clientInit + s.down.returned - shown - s.downForwarded
 		unsent := shown + s.downForwarded - s.downSent
 		level := s.down.creditLevel
+		// One that credits as it reads stopped wherever it holds, and gets
+		// a frame for a read, should its credits have been Chromium's timer
+		// ones a stall delivered together: the timer fires only at a read.
+		steps := c.readsInSteps(s)
 		switch {
 		case owed <= 0 && unsent <= 0:
 			s.down.stopped = true
 			s.down.waiting = time.Time{}
-		case level > 0 && held >= level:
+		case steps || level > 0 && held >= level:
 			s.down.stopped = true
 			s.down.waiting = time.Time{}
 			// Its level may be short of its reader's point, as one Chromium
@@ -2056,17 +2087,16 @@ func (c *flowConn) unstick(now time.Time, out []byte) []byte {
 			// reads and returns credit.
 			timer := !s.down.creditedAt.IsZero() && now.Sub(s.down.creditedAt) >= flowCreditTimer
 			if (timer || quiet >= 2 && quiet&(quiet-1) == 0) && owed > 0 {
-				nudged = append(nudged, trickle{id, s, max(level/8, h2MinMaxFrameSize), timer})
+				n := max(level/8, h2MinMaxFrameSize)
+				if steps {
+					n = h2MinMaxFrameSize
+				}
+				nudged = append(nudged, trickle{id, s, n, timer})
 			}
 		}
 		if !s.down.parked {
 			parked = append(parked, s)
 		}
-	}
-	if c.smallStep {
-		// A reader that returns credit as it reads and returned none over a
-		// round stopped: nothing more brings it on.
-		nudged = nudged[:0]
 	}
 	for _, s := range parked {
 		c.park(s)
@@ -2131,7 +2161,8 @@ func (c *flowConn) unstick(now time.Time, out []byte) []byte {
 			grown *= 2
 		}
 		s.down.cap = int32(min(int64(c.down.max), max(grown, point)))
-		raise := s.down.parked && c.sendWindow > 0 && !c.smallStep
+		steps := c.readsInSteps(s)
+		raise := s.down.parked && c.sendWindow > 0 && !steps
 		// What the download itself could take: its window and cap, and no
 		// further than where its reader returned credit before, once that is
 		// known.
@@ -2169,9 +2200,9 @@ func (c *flowConn) unstick(now time.Time, out []byte) []byte {
 			s.down.stuckSince = time.Time{}
 			c.forwardDown(s, rel)
 			out = appendWindowUpdate(out, id, rel)
-		case s.down.parked && c.smallStep:
-			// Parked for a client whose readers return credit as they read:
-			// stopped until its own credit.
+		case s.down.parked && steps:
+			// A reader that credits as it reads, parked: stopped until its
+			// own credit.
 			s.down.stopped = true
 			s.down.waiting = time.Time{}
 			s.down.stuckSince = time.Time{}
