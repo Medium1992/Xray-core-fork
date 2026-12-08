@@ -394,3 +394,34 @@ func TestFlowADownloadThatReturnedBatchedTimerCreditCanFinish(t *testing.T) {
 		})
 	}
 }
+
+// A small-step client's limit is three budgets, or the budget and one
+// stream window of the client's up to Chromium's 6 MiB, where that is
+// more: room for one reader that credits at half its window, and no more
+// for a client that asks for a larger window.
+func TestFlowSmallStepLimitKeepsRoomForABrowserWindowOnly(t *testing.T) {
+	for _, tc := range []struct {
+		budget int64
+		window uint32
+		limit  int64
+	}{
+		{flowServerSendWindow, 4 << 20, 3 * flowServerSendWindow},
+		{flowServerSendWindow, 16 << 20, 3 * flowServerSendWindow},
+		{2 << 20, 4 << 20, 6 << 20},
+		{512 << 10, 6 << 20, 512<<10 + 6<<20},
+		{512 << 10, 16 << 20, 512<<10 + 6<<20},
+	} {
+		h := openStreams(t, tc.budget, tc.window, 1)
+		h.manualGuard()
+		sendAll(t, h)
+		readInSteps(h, 1, flowStepRun)
+		h.locked(func(c *flowConn) {
+			if !c.smallStep {
+				t.Fatalf("budget %d, window %d: not small step", tc.budget, tc.window)
+			}
+			if got := c.clientLimit(); got != tc.limit {
+				t.Fatalf("budget %d, window %d: limit %d, want %d", tc.budget, tc.window, got, tc.limit)
+			}
+		})
+	}
+}

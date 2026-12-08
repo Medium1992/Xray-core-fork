@@ -1584,7 +1584,7 @@ func (c *flowConn) totalHolds() int64 {
 // share the budget; those that went quiet hold the rest. 16 MiB with the
 // defaults and Go's 4 MiB stream window. A smallStep client holds what it
 // has not read, so three budgets at most (12 MiB), or the budget and one
-// window of the client's where that is more.
+// window of the client's, up to 6 MiB, where that is more.
 func (c *flowConn) clientLimit() int64 {
 	if c.smallStep && c.sendWindow > 0 {
 		// Credit comes back as the client reads, so what it holds is in its
@@ -1594,8 +1594,11 @@ func (c *flowConn) clientLimit() int64 {
 		// two, and ever less past that. A budget under half the client's
 		// window still leaves one download room to get to it, should the
 		// client credit at half its window after all (Chromium's timer
-		// credits, delivered together, look like small steps).
-		return max(3*c.sendWindow, c.sendWindow+int64(c.clientInit))
+		// credits, delivered together, look like small steps): a browser's
+		// window, no more, so that a client that asks for a larger one
+		// (x/net through h2Params) keeps three budgets.
+		window := min(int64(c.clientInit), flowBrowserWindow)
+		return max(3*c.sendWindow, c.sendWindow+window)
 	}
 	reserve := max(c.sendWindow, int64(c.clientInit))
 	return c.sendWindow + 3*reserve
@@ -1878,6 +1881,10 @@ const (
 	// where a reader that returns credit as it reads (x/net) returns what
 	// one read took, now and then a few frames.
 	flowBulkCredit = 256 << 10
+	// flowBrowserWindow is the most of the client's stream window a
+	// smallStep client's limit keeps room for: Chromium's 6 MiB, more than
+	// Firefox needs to credit (4 MiB read).
+	flowBrowserWindow = 6 << 20
 )
 
 // readsInSteps is whether s, quiet over a guard round, stopped reading: the
