@@ -474,13 +474,21 @@ func TestFlowManyChromiumDownloadsKeepPace(t *testing.T) {
 // reader reads 1 MiB but the paused ones over rounds [from, to), and a
 // guard delay passes. Returns what did not finish.
 func chromiumReaders(t *testing.T, paused []uint32, from, to int) []string {
+	return chromiumReadersAfter(t, flowServerSendWindow, false, paused, from, to)
+}
+
+// chromiumReadersAfter is chromiumReaders on a budget of budget, the quiet
+// stream's credit four 16 KiB WINDOW_UPDATEs in one read when batched:
+// Chromium's timer credits, 5 s apart as it sent them, that a stalled path
+// delivered together.
+func chromiumReadersAfter(t *testing.T, budget int64, batched bool, paused []uint32, from, to int) []string {
 	const (
 		want     = 24 << 20
 		perRound = 1 << 20
 		stream   = 6 << 20
 		conn     = 15 << 20
 	)
-	h := newFlowHarnessWindow(t, flowServerSendWindow)
+	h := newFlowHarnessWindow(t, budget)
 	h.track()
 	h.manualGuard()
 	h.fromClient(func(fr *http2.Framer) {
@@ -491,14 +499,22 @@ func chromiumReaders(t *testing.T, paused []uint32, from, to int) []string {
 		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: stream})
 	}), 0)
 	openResponse(t, h, 1)
-	sendOn(t, h, 1, 16<<10)
-	creditOn(h, 1, 16<<10)
+	var quiet int64 = 16 << 10
+	if batched {
+		quiet = 64 << 10
+	}
+	sendOn(t, h, 1, quiet)
+	h.fromClient(func(fr *http2.Framer) {
+		for range quiet / (16 << 10) {
+			fr.WriteWindowUpdate(1, 16<<10)
+		}
+	})
 	ids := []uint32{3, 5, 7, 9}
 	for _, id := range ids {
 		openResponse(t, h, id)
 	}
 	got, read, credited := map[uint32]int64{}, map[uint32]int64{}, map[uint32]int64{}
-	var connRead, connCredited int64 = 0, 16 << 10
+	var connRead, connCredited int64 = 0, quiet
 	done := 0
 	for round := 0; round < 600 && done < len(ids); round++ {
 		for _, id := range ids {
@@ -534,7 +550,7 @@ func chromiumReaders(t *testing.T, paused []uint32, from, to int) []string {
 				credited[id] = read[id]
 			}
 		}
-		if owed := connRead - connCredited + 16<<10; owed > conn/2 {
+		if owed := connRead - connCredited + quiet; owed > conn/2 {
 			creditOn(h, 0, owed)
 			connCredited += owed
 		}
@@ -564,5 +580,18 @@ func TestFlowChromiumReadersAllFinish(t *testing.T) {
 				t.Fatal(strings.Join(stalled, "\n"))
 			}
 		})
+	}
+}
+
+// Chromium's timer credits on a quiet stream, delivered together, look like
+// a reader that credits as it reads: the readers that credit at half their
+// window, which never credited yet, still get to it, on the default budget
+// and on one of 512 KiB, under half Chromium's 6 MiB stream window, where
+// the limit leaves room for one reader to get to where it credits.
+func TestFlowChromiumReadersFinishPastBatchedTimerCredit(t *testing.T) {
+	for _, budget := range []int64{flowServerSendWindow, 512 << 10} {
+		if stalled := chromiumReadersAfter(t, budget, true, nil, 0, 0); len(stalled) > 0 {
+			t.Fatalf("budget %d:\n%s", budget, strings.Join(stalled, "\n"))
+		}
 	}
 }
