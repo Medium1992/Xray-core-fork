@@ -399,9 +399,16 @@ guard it.
   64 KiB, each within 1s of the last, and none of 256 KiB or more, as
   Go's x/net) holds what it holds unread: it gets no reserve, raises or
   trickles for stopped downloads, and holds three budgets at most a
-  connection. Readers keep the whole budget while stopped downloads hold
-  up to two, less from two to three, a frame at three. Covered by
-  `h2flow_small_step_test.go`.
+  connection (or the budget and one of its stream windows, where that is
+  more). Readers keep the whole budget while stopped downloads hold up to
+  two, less from two to three, a frame at three. Only a download that
+  made such a run itself is stopped without raises, and it still gets a
+  frame in its trickle rounds: credits are told by when they arrive, and
+  Chromium's 5s timer credits delivered together after a stall look like
+  a run, while its timer credits again only at a read. A credit of
+  256 KiB or more brings the stopped downloads back to the guard. Covered
+  by `h2flow_small_step_test.go` and the batched-timer cases in
+  `h2flow_matrix_model_test.go`.
   `transport/internet/splithttp/BASELINE.md` holds its benchmarks and gates.
   Covered by the `h2flow*_test.go` tests and
   `common/singmux/xhttp_flow_verify_integration_test.go`.
