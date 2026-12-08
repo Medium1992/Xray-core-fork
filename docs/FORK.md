@@ -399,8 +399,8 @@ guard it.
   64 KiB, each within 1s of the last, and none of 256 KiB or more, as
   Go's x/net) holds what it holds unread: it gets no reserve, raises or
   trickles for stopped downloads, and holds three budgets at most a
-  connection (or the budget and one of its stream windows, where that is
-  more). Readers keep the whole budget while stopped downloads hold up to
+  connection (or the budget and one of its stream windows up to 6 MiB,
+  Chromium's, where that is more). Readers keep the whole budget while stopped downloads hold up to
   two, less from two to three, a frame at three. Only a download that
   made such a run itself is stopped without raises, and it still gets a
   frame in its trickle rounds: credits are told by when they arrive, and
