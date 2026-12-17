@@ -376,3 +376,118 @@ func TestFlowLeavesDownloadSettingsUngoverned(t *testing.T) {
 		t.Error("the environment turns it on for both")
 	}
 }
+
+// TestFlowNoDownloadCreditBeforeAnAcceptedRequest: the stack gets no download
+// credit past the window it was shown before a request is accepted, so a
+// client may lower its window to 0 and keep the connection.
+func TestFlowNoDownloadCreditBeforeAnAcceptedRequest(t *testing.T) {
+	h := newUnacceptedHarness(t)
+	opened := h.openStream(1 << 20)
+	credited := func(b []byte, id uint32) bool {
+		fr := http2.NewFramer(nil, bytes.NewReader(b))
+		for {
+			f, err := fr.ReadFrame()
+			if err != nil {
+				return false
+			}
+			if w, ok := f.(*http2.WindowUpdateFrame); ok && w.StreamID == id {
+				return true
+			}
+		}
+	}
+	if credited(opened, 1) {
+		t.Fatal("credit for a request not accepted")
+	}
+	h.fromClient(func(fr *http2.Framer) { fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 0}) })
+	if h.c.isBroken() {
+		t.Fatal("a client lowered its window and was given up")
+	}
+	h.fromClient(func(fr *http2.Framer) {
+		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 20})
+	})
+	h.c.mu.Lock()
+	h.c.accepted = true
+	h.c.mu.Unlock()
+	if out := h.fromClient(func(fr *http2.Framer) { fr.WriteWindowUpdate(1, 1) }); !credited(out, 1) {
+		t.Fatal("no credit once accepted")
+	}
+}
+
+// TestFlowPastTheConnectionWindowGetsAGoAway: the frames before the error
+// reach the stack, then the client gets the GOAWAY FLOW_CONTROL_ERROR a stack
+// would send, naming its last stream, and the connection ends.
+func TestFlowPastTheConnectionWindowGetsAGoAway(t *testing.T) {
+	h := newFlowHarness(t)
+	h.openStream(4 << 20)
+	in := frames(func(fr *http2.Framer) {
+		fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 3, BlockFragment: []byte{0x83}, EndHeaders: true})
+		writeDataSplit(fr, 3, 2<<20)
+	})
+	got := h.fromClientRaw(in)
+	if !h.c.isBroken() {
+		t.Fatal("a client past the connection window was not given up on")
+	}
+	if !bytes.HasPrefix(in, got[:9]) || len(got) >= len(in) {
+		t.Fatalf("the stack read %d of %d bytes", len(got), len(in))
+	}
+	fr := http2.NewFramer(nil, bytes.NewReader(h.conn.take()))
+	for {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			t.Fatalf("no GOAWAY: %v", err)
+		}
+		if g, ok := f.(*http2.GoAwayFrame); ok {
+			if g.ErrCode != http2.ErrCodeFlowControl || g.LastStreamID != 3 {
+				t.Fatalf("GOAWAY %v, last stream %d", g.ErrCode, g.LastStreamID)
+			}
+			break
+		}
+	}
+}
+
+// TestFlowLoweredWindowIsAnsweredAsStock: a client may lower its initial
+// window (RFC 9113 section 6.9.2): with h2Flow and without, a refused request
+// is answered and the connection stays open.
+func TestFlowLoweredWindowIsAnsweredAsStock(t *testing.T) {
+	react := func(governed bool) string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		protocols := new(http.Protocols)
+		protocols.SetUnencryptedHTTP2(true)
+		srv := &http.Server{Handler: http.NotFoundHandler(), Protocols: protocols}
+		var l net.Listener = ln
+		if governed {
+			l = &unacceptedListener{ln}
+		}
+		go srv.Serve(l)
+		defer srv.Close()
+		return h2Reaction(t, ln.Addr().String(), frames(func(fr *http2.Framer) {
+			fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 20})
+			fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: []byte{0x82, 0x86, 0x84, 0x41, 1, 'a'}, EndHeaders: true, EndStream: true})
+			fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 0})
+		}))
+	}
+	want := react(false)
+	if want != "settings acked true, goaway none, connection left open" {
+		t.Fatalf("stock server: %s", want)
+	}
+	if got := react(true); got != want {
+		t.Fatalf("governed server: %s; stock: %s", got, want)
+	}
+}
+
+// unacceptedListener governs its connections as a server whose XHTTP handler
+// has accepted no request yet.
+type unacceptedListener struct{ net.Listener }
+
+func (l *unacceptedListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	fc := newFlowConn(c, testUp, testDown)
+	fc.accepted = false
+	return fc, nil
+}

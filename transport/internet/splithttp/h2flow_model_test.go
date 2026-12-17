@@ -1050,3 +1050,5 @@ func runProtoModel(t *testing.T, seed uint64, up, down flowLimit, client bool, s
 func isSettingsAck(f rawFrame) bool {
 	return f.typ == h2Settings && f.flags&h2FlagAck != 0
 }
+
+func (c *captureConn) SetWriteDeadline(time.Time) error { return nil }

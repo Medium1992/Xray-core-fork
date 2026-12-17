@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/net/http2"
 )
@@ -117,3 +118,5 @@ func TestFlowClientRecordSizes(t *testing.T) {
 		t.Errorf("toward a governed server a governed client made %d writes, a stock one %d", len(governed), len(stock))
 	}
 }
+
+func (c *writeSizes) SetWriteDeadline(time.Time) error { return nil }

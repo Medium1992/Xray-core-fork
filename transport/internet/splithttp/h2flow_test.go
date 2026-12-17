@@ -1256,3 +1256,5 @@ func TestFlowCloseUnderLoad(t *testing.T) {
 	}
 	goroutinesSettle(t, before)
 }
+
+func (c *stallConn) SetWriteDeadline(time.Time) error { return nil }

@@ -851,6 +851,12 @@ type flowConn struct {
 	broken       bool
 	// brokenWhy is giveUp's reason until it is logged, see endGivenUp.
 	brokenWhy string
+	// goaway is the connection error a stack without the governor would
+	// raise for what the governor gave the connection up for, sent before it
+	// closes, see endGivenUp; lastOpened the last stream the client opened.
+	goaway     uint32
+	hasGoaway  bool
+	lastOpened uint32
 	// goneAway says the server sent GOAWAY, and goAwayLast is the last
 	// client stream it named: it takes up none past that.
 	goneAway   bool
@@ -1286,6 +1292,9 @@ func putFlowBuf(p *[]byte, b []byte) {
 }
 
 func (c *flowConn) Read(b []byte) (int, error) {
+	if len(c.rpending) == 0 && c.isBroken() {
+		return 0, c.endGivenUp()
+	}
 	if len(c.rpending) > 0 {
 		n := copy(b, c.rpending)
 		c.rpending = c.rpending[n:]
@@ -1322,7 +1331,9 @@ func (c *flowConn) Read(b []byte) (int, error) {
 			out = c.readFrames(in[:n], b[:0:len(b)])
 		}
 		putFlowBuf(buf, in)
-		if c.isBroken() {
+		// The frames before an error go to the stack first, as a stack reads
+		// them; the next Read ends the connection.
+		if c.isBroken() && len(out) == 0 {
 			return 0, c.endGivenUp()
 		}
 		m := copy(b, out)
@@ -1418,7 +1429,7 @@ func (c *flowConn) Write(b []byte) (int, error) {
 	c.wmu.Lock()
 	buf := getFlowBuf(len(b) + 64)
 	out := c.fromServer(b, (*buf)[:0])
-	if c.isBroken() {
+	if c.isBroken() && !c.owesGoaway() {
 		putFlowBuf(buf, out)
 		c.wmu.Unlock()
 		return 0, c.endGivenUp()
@@ -2385,6 +2396,13 @@ func (c *flowConn) downRelease(s *flowStream) int64 {
 // windowRelease is downRelease but for the budget and the limit: what the
 // client's window and the download's cap allow.
 func (c *flowConn) windowRelease(s *flowStream) int64 {
+	// Nothing past the window the stack was shown before a request is
+	// accepted: refusals carry no body, and a client may then lower its
+	// window to anything (RFC 9113 section 6.9.2) and keep the connection,
+	// as with a stack without the governor.
+	if !c.client && !c.accepted {
+		return 0
+	}
 	bank := int64(c.clientInit) + s.down.returned - int64(c.clientShown) - s.downForwarded
 	held := int64(c.clientShown) + s.downForwarded - s.down.returned
 	rel := min(bank, int64(s.down.cap)-held, h2MaxWindow)
@@ -2475,12 +2493,43 @@ func (c *flowConn) endGivenUp() error {
 	c.mu.Lock()
 	why := c.brokenWhy
 	c.brokenWhy = ""
+	var goaway []byte
+	if c.hasGoaway && c.wp.atBoundary() {
+		goaway = appendGoAway(nil, c.lastOpened, c.goaway)
+	}
+	c.hasGoaway = false
 	c.mu.Unlock()
+	// Written only where no write of the stack's is under way, and ended as
+	// the stack ends a connection after its GOAWAY.
+	if goaway != nil && c.wmu.TryLock() {
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(time.Second))
+		if _, err := c.Conn.Write(goaway); err == nil {
+			if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+				_ = cw.CloseWrite()
+			}
+		}
+		c.wmu.Unlock()
+	}
 	if why != "" {
 		xerrors.LogDebug(context.Background(), "XHTTP h2Flow: closing the connection with ", c.RemoteAddr(), ": ", why)
 	}
 	c.Close()
 	return errFlowGivenUp
+}
+
+// owesGoaway reports whether the connection is given up with a GOAWAY still to
+// send: the stack's writes then still go out, its answers to what it read.
+func (c *flowConn) owesGoaway() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hasGoaway
+}
+
+// appendGoAway adds a GOAWAY naming last and code, without debug data.
+func appendGoAway(out []byte, last, code uint32) []byte {
+	out = append(out, 0, 0, 8, h2GoAway, 0, 0, 0, 0, 0)
+	out = binary.BigEndian.AppendUint32(out, last&0x7fffffff)
+	return binary.BigEndian.AppendUint32(out, code)
 }
 
 // isBroken reports whether the connection has to go, see giveUp.
@@ -2507,6 +2556,11 @@ type flowReader flowConn
 
 func (r *flowReader) frame(f h2Frame) (drop bool) {
 	c := (*flowConn)(r)
+	// What came after the error is not the stack's to see, as a stack that
+	// raised it reads no further.
+	if c.broken {
+		return true
+	}
 	// Past the frame size the client was told, which a governed server's
 	// stack holds to as well, see serverHTTP2Config: the stack has to see it
 	// to answer with its FRAME_SIZE_ERROR, so it is not dropped below.
@@ -2532,6 +2586,7 @@ func (r *flowReader) frame(f h2Frame) (drop bool) {
 				s.down.cap = c.down.max
 			}
 			c.streams[f.stream] = s
+			c.lastOpened = max(c.lastOpened, f.stream)
 			c.downOpen++
 			c.opened = append(c.opened, f.stream)
 		}
@@ -2547,8 +2602,10 @@ func (r *flowReader) frame(f h2Frame) (drop bool) {
 		// governor does, as the stack would with the windows shown.
 		up := !c.client && c.up.enabled()
 		if up && c.upConnSent > h2InitWindow+c.upConnForwarded {
+			// The stack, shown more, cannot raise it itself.
+			c.goaway, c.hasGoaway = h2ErrFlowControl, true
 			c.giveUp("the client sent past the connection window")
-			return false
+			return true
 		}
 		if s := c.stream(f.stream); s != nil {
 			s.upSent += int64(f.length)
@@ -2588,6 +2645,9 @@ func (r *flowReader) frame(f h2Frame) (drop bool) {
 
 func (r *flowReader) control(f h2Frame, header, payload, out []byte) []byte {
 	c := (*flowConn)(r)
+	if c.broken {
+		return out
+	}
 	switch f.typ {
 	case h2Settings:
 		if f.flags&h2FlagAck == 0 && validSettings(payload) {
