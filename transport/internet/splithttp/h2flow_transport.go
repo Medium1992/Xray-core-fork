@@ -83,7 +83,8 @@ func (c *Config) h2ReceiveConfig(server bool) *http.HTTP2Config {
 // or nil to keep Go's defaults. Upstream's h2Params is the base; a receive
 // window set in h2Flow overrides it, and with the governor on its defaults
 // fill a window still unset. A governed server must not advertise more
-// concurrent streams than the governor tracks.
+// concurrent streams than the governor tracks, and its stack takes frames no
+// larger than the governor shows.
 func (c *Config) serverHTTP2Config() (*http.HTTP2Config, error) {
 	var conf *http.HTTP2Config
 	if len(c.H2Params) > 0 {
@@ -108,6 +109,10 @@ func (c *Config) serverHTTP2Config() (*http.HTTP2Config, error) {
 		conf.MaxReceiveBufferPerConnection = conn
 	}
 	if governed {
+		// The governor shows a client 16 KiB whatever is set here, see
+		// capFrameSize: the stack holds to the same, so that it refuses a
+		// larger frame.
+		conf.MaxReadFrameSize = h2MinMaxFrameSize
 		if conf.MaxReceiveBufferPerStream == 0 {
 			conf.MaxReceiveBufferPerStream = flowServerReceiveWindow
 		}

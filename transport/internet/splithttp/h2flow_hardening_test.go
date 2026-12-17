@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"net"
+	"net/http"
 	"os"
+	"strings"
 	"testing"
 
 	"golang.org/x/net/http2"
@@ -107,23 +109,81 @@ func TestFlowConnContextKeysTheGovernor(t *testing.T) {
 	}
 }
 
-// TestFlowOversizedFrameEndsTheConnection: the peer was told frames of at
-// most 16 KiB while the stack takes larger ones, so the governor raises the
-// FRAME_SIZE_ERROR, here on a DATA frame past the stream's window, which it
-// would otherwise drop unseen.
-func TestFlowOversizedFrameEndsTheConnection(t *testing.T) {
-	h := newFlowHarness(t)
-	h.openStream(4 << 20)
-	h.fromClient(func(fr *http2.Framer) { fr.WriteData(1, false, make([]byte, h2MinMaxFrameSize+1)) })
-	if !h.c.isBroken() {
-		t.Fatal("a DATA frame past 16 KiB was taken")
+// TestFlowOversizedFrameIsTheStacksToRefuse: a DATA frame over the 16 KiB the
+// client was told reaches the stack even past its stream's window; one of
+// 16 KiB there is dropped and its stream reset.
+func TestFlowOversizedFrameIsTheStacksToRefuse(t *testing.T) {
+	for _, over := range []int{1, 0} {
+		h := newFlowHarness(t)
+		h.openStream(4 << 20)
+		h.c.serverShown = 0
+		in := frames(func(fr *http2.Framer) { fr.WriteData(1, false, make([]byte, h2MinMaxFrameSize+over)) })
+		got := h.fromClientRaw(in)
+		if passed := bytes.HasPrefix(got, in); passed != (over > 0) {
+			t.Fatalf("%d bytes over: reached the stack %v", over, passed)
+		}
+		if h.c.isBroken() {
+			t.Fatalf("%d bytes over: the governor ended the connection", over)
+		}
 	}
+}
 
-	h = newFlowHarness(t)
-	h.openStream(4 << 20)
-	h.fromClient(func(fr *http2.Framer) { fr.WriteData(1, false, make([]byte, h2MinMaxFrameSize)) })
-	if h.c.isBroken() {
-		t.Fatal("a DATA frame of 16 KiB ended the connection")
+// TestFlowOversizedFrameIsAnsweredAsStock: h2Flow does not show in the answer
+// to a frame over the advertised size, on a request the handler refuses.
+func TestFlowOversizedFrameIsAnsweredAsStock(t *testing.T) {
+	react := func(governed bool) string {
+		conf := &http.HTTP2Config{MaxReadFrameSize: h2MinMaxFrameSize}
+		up, down := flowLimit{}, flowLimit{}
+		if governed {
+			up, down = testUp, testDown
+			var err error
+			// A configured frame size is not what the governor shows either.
+			c := &Config{H2Flow: &H2FlowConfig{Mode: 1}, H2Params: []byte(`{"MaxReadFrameSize": 1048576}`)}
+			if conf, err = c.serverHTTP2Config(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		protocols := new(http.Protocols)
+		protocols.SetUnencryptedHTTP2(true)
+		srv := &http.Server{Handler: http.NotFoundHandler(), Protocols: protocols, HTTP2: conf}
+		go srv.Serve(&testListener{Listener: ln, up: up, down: down})
+		defer srv.Close()
+		return h2Reaction(t, ln.Addr().String(), frames(func(fr *http2.Framer) {
+			fr.WriteSettings()
+			// POST http://a/
+			fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: []byte{0x83, 0x86, 0x84, 0x41, 1, 'a'}, EndHeaders: true})
+			fr.WriteData(1, false, make([]byte, h2MinMaxFrameSize+1))
+		}))
+	}
+	want := react(false)
+	if !strings.Contains(want, "goaway FRAME_SIZE_ERROR") {
+		t.Fatalf("stock server: %s", want)
+	}
+	if got := react(true); got != want {
+		t.Fatalf("governed server: %s; stock: %s", got, want)
+	}
+}
+
+// TestFlowGuardWaitsForAnAcceptedRequest: the guard sends no PING before a
+// request is accepted.
+func TestFlowGuardWaitsForAnAcceptedRequest(t *testing.T) {
+	c := newFlowConn(&scriptConn{}, flowDefault, flowDefault)
+	c.settingsSent, c.accepted, c.downParked = true, false, 1
+	c.mode.Store(flowH2)
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	c.fireGuard()
+	if c.guardProbe || len(c.wqueue) > 0 {
+		t.Fatal("the guard sent a PING before any accepted request")
+	}
+	c.accepted = true
+	c.fireGuard()
+	if !c.guardProbe || len(c.wqueue) == 0 {
+		t.Fatal("the guard sent no PING after one")
 	}
 }
 
