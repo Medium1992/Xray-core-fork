@@ -151,6 +151,10 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 	}
 	obfsPaddingAccepted := h.config.XPaddingObfsMode && paddingValue != ""
 
+	if fc, ok := request.Context().Value(flowConnKey{}).(*flowConn); ok {
+		fc.requestAccepted()
+	}
+
 	sessionId, seqStr := h.config.ExtractMetaFromRequest(request, h.path)
 
 	if sessionId == "" && h.config.Mode != "" && h.config.Mode != "auto" && h.config.Mode != "stream-one" && h.config.Mode != "stream-up" {
@@ -578,6 +582,7 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
 			fl := &flowListener{Listener: l.listener, up: flowDefault, down: flowDefault, sendWindow: l.config.h2SendWindow(), noQueueCuts: l.config.GetH2Flow().GetNoQueueCuts()}
 			fl.connWindow = h2ConnWindow(l.server.HTTP2)
 			l.listener = fl
+			l.server.ConnContext = flowConnContext
 		}
 		go func() {
 			if err := l.server.Serve(l.listener); err != nil {

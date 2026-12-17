@@ -1,0 +1,217 @@
+package splithttp
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"net"
+	"os"
+	"testing"
+
+	"golang.org/x/net/http2"
+)
+
+func TestMain(m *testing.M) {
+	// Most tests drive the governor without the XHTTP handler, which is what
+	// accepts a request, see requestAccepted.
+	flowAcceptAll = true
+	os.Exit(m.Run())
+}
+
+// newUnacceptedHarness is a server harness whose connection has not had a
+// request accepted yet, as each one starts outside tests.
+func newUnacceptedHarness(t *testing.T) *flowHarness {
+	t.Helper()
+	sc := &scriptConn{}
+	c := newFlowConn(sc, flowDefault, flowDefault)
+	c.accepted = false
+	h := &flowHarness{t: t, conn: sc, c: c}
+	if got := h.fromClientRaw([]byte(h2Preface)); string(got) != h2Preface {
+		t.Fatalf("preface reached the server as %q", got)
+	}
+	return h
+}
+
+// TestFlowServerPingsOnlyForAnAcceptedRequest: a client that only opens
+// HTTP/2 and sends requests the handler refuses, such as a probe on plain
+// TLS, sees no PING; the first accepted request gets the tagged PING ahead of
+// its response, where a governed client looks for it.
+func TestFlowServerPingsOnlyForAnAcceptedRequest(t *testing.T) {
+	h := newUnacceptedHarness(t)
+	var got []byte
+	got = append(got, h.fromClient(func(fr *http2.Framer) {
+		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 4 << 20})
+	})...)
+	got = append(got, h.fromServer(func(fr *http2.Framer) {
+		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 20})
+		fr.WriteSettingsAck()
+	})...)
+	h.fromClient(func(fr *http2.Framer) {
+		fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: []byte{0x82}, EndHeaders: true, EndStream: true})
+	})
+	// A refused request: 404, then nothing else.
+	got = h.fromServer(func(fr *http2.Framer) {
+		fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: []byte{0x8d}, EndHeaders: true, EndStream: true})
+	})
+	h.dueForPing()
+	got = append(got, h.fromServer(func(fr *http2.Framer) { fr.WritePing(false, [8]byte{}) })...)
+	for _, p := range pings(t, got) {
+		if p != ([8]byte{}) {
+			t.Fatalf("a connection without an accepted request got the governor's PING %x", p)
+		}
+	}
+
+	h.fromClient(func(fr *http2.Framer) {
+		fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 3, BlockFragment: []byte{0x82}, EndHeaders: true})
+	})
+	h.c.requestAccepted()
+	h.sync()
+	got = append(h.conn.take(), h.fromServer(func(fr *http2.Framer) {
+		fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 3, BlockFragment: []byte{0x88}, EndHeaders: true})
+	})...)
+	fr := http2.NewFramer(nil, bytes.NewReader(got))
+	first, err := fr.ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ping, ok := first.(*http2.PingFrame)
+	if !ok || ping.IsAck() {
+		t.Fatalf("the accepted request's response came after %v, want the governor's PING first", first.Header())
+	}
+	if binary.BigEndian.Uint32(ping.Data[:]) != flowPingTag {
+		t.Fatalf("first PING %x is not tagged", ping.Data)
+	}
+	if _, err := fr.ReadFrame(); err != nil {
+		t.Fatalf("response after the PING: %v", err)
+	}
+
+	// The next accepted request sends no second PING.
+	h.c.requestAccepted()
+	h.sync()
+	if got := h.conn.take(); len(got) > 0 {
+		t.Fatalf("a second accepted request sent %x", got)
+	}
+}
+
+// TestFlowConnContextKeysTheGovernor: the handler finds the governor of its
+// request's connection, bare or over TLS.
+func TestFlowConnContextKeysTheGovernor(t *testing.T) {
+	c := newFlowConn(&scriptConn{}, flowDefault, flowDefault)
+	for _, conn := range []net.Conn{c, flowTLSConn{c}} {
+		if got, _ := flowConnContext(context.Background(), conn).Value(flowConnKey{}).(*flowConn); got != c {
+			t.Fatalf("%T: context holds %v", conn, got)
+		}
+	}
+	if got := flowConnContext(context.Background(), &scriptConn{}).Value(flowConnKey{}); got != nil {
+		t.Fatalf("an ungoverned connection's context holds %v", got)
+	}
+}
+
+// TestFlowOversizedFrameEndsTheConnection: the peer was told frames of at
+// most 16 KiB while the stack takes larger ones, so the governor raises the
+// FRAME_SIZE_ERROR, here on a DATA frame past the stream's window, which it
+// would otherwise drop unseen.
+func TestFlowOversizedFrameEndsTheConnection(t *testing.T) {
+	h := newFlowHarness(t)
+	h.openStream(4 << 20)
+	h.fromClient(func(fr *http2.Framer) { fr.WriteData(1, false, make([]byte, h2MinMaxFrameSize+1)) })
+	if !h.c.isBroken() {
+		t.Fatal("a DATA frame past 16 KiB was taken")
+	}
+
+	h = newFlowHarness(t)
+	h.openStream(4 << 20)
+	h.fromClient(func(fr *http2.Framer) { fr.WriteData(1, false, make([]byte, h2MinMaxFrameSize)) })
+	if h.c.isBroken() {
+		t.Fatal("a DATA frame of 16 KiB ended the connection")
+	}
+}
+
+// TestFlowResetQueueIsBounded: a client that keeps opening streams and
+// sending past their windows while it reads nothing cannot grow the queue of
+// resets for it without end.
+func TestFlowResetQueueIsBounded(t *testing.T) {
+	h := newFlowHarness(t)
+	h.openStream(4 << 20)
+	h.c.mu.Lock()
+	shown := int(h.c.serverShown)
+	h.c.mu.Unlock()
+	// Hold the write side, as a client that reads nothing does.
+	h.c.wmu.Lock()
+	defer h.c.wmu.Unlock()
+	resets := 0
+	for id := uint32(3); id < 1<<20 && !h.c.isBroken(); id += 2 {
+		// The server reads each body and hands its connection credit back,
+		// so the connection window always has room for the next stream.
+		h.c.mu.Lock()
+		h.c.upConnForwarded += int64(shown) + h2MinMaxFrameSize
+		h.c.mu.Unlock()
+		// Read as the server does, without waiting for the held write side.
+		h.conn.feed(frames(func(fr *http2.Framer) {
+			fr.WriteHeaders(http2.HeadersFrameParam{StreamID: id, BlockFragment: []byte{0x82}, EndHeaders: true})
+			for sent := 0; sent <= shown; sent += h2MinMaxFrameSize {
+				fr.WriteData(id, false, make([]byte, h2MinMaxFrameSize))
+			}
+		}))
+		buf := make([]byte, 64<<10)
+		for {
+			if _, err := h.c.Read(buf); err != nil {
+				break
+			}
+		}
+		h.c.mu.Lock()
+		queued := len(h.c.wqueue)
+		h.c.mu.Unlock()
+		if !h.c.isBroken() {
+			resets++
+		}
+		if queued > flowQueueMax+h2FrameHeader+4 {
+			t.Fatalf("%d bytes queued for a client that reads nothing", queued)
+		}
+	}
+	if !h.c.isBroken() {
+		t.Fatal("the client was never given up on")
+	}
+	if want := flowQueueMax / (h2FrameHeader + 4) / 2; resets < want {
+		t.Fatalf("given up on after %d resets, want the queue's bound (%d) to end it", resets, want)
+	}
+}
+
+// TestFlowGuardProbeIsNotLostBehindResets: a reset queued for the client does
+// not keep the guard's PING from being sent once it is noted as sent.
+func TestFlowGuardProbeIsNotLostBehindResets(t *testing.T) {
+	c := newFlowConn(&scriptConn{}, flowDefault, flowDefault)
+	c.settingsSent = true
+	c.mode.Store(flowH2)
+	c.streams[1] = &flowStream{}
+	c.downParked = 1
+	c.wmu.Lock()
+	c.wqueue = appendRSTStream(c.wqueue, 3, h2ErrFlowControl)
+	c.fireGuard()
+	c.mu.Lock()
+	probe, queued := c.guardProbe, c.wqueue
+	c.mu.Unlock()
+	c.wmu.Unlock()
+	if !probe {
+		t.Fatal("the guard sent no probe while a reset was queued")
+	}
+	fr := http2.NewFramer(nil, bytes.NewReader(queued))
+	for {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			t.Fatal("the probe noted as sent is not in the queue")
+		}
+		if p, ok := f.(*http2.PingFrame); ok && !p.IsAck() {
+			break
+		}
+	}
+	// A guard that fires again before the probe is written queues no second.
+	c.wmu.Lock()
+	before := len(c.wqueue)
+	c.fireGuard()
+	after := len(c.wqueue)
+	c.wmu.Unlock()
+	if after != before {
+		t.Fatalf("a second probe was queued: %d bytes, then %d", before, after)
+	}
+}
