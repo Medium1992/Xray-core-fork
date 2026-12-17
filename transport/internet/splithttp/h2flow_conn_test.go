@@ -49,6 +49,7 @@ func TestFlowUploadConnectionWindow(t *testing.T) {
 	credit += connCredit(t, h.fromServer(func(fr *http2.Framer) { fr.WriteWindowUpdate(1, chunk) }))
 	h.c.mu.Lock()
 	h.c.streams[1].up.cap = 4 << 20
+	h.c.noteUp(h.c.streams[1])
 	h.c.mu.Unlock()
 	credit += connCredit(t, h.fromServer(func(fr *http2.Framer) { fr.WriteWindowUpdate(0, chunk) }))
 	returned += chunk
@@ -154,6 +155,7 @@ func TestFlowShrunkCapsLeaveConnectionRoom(t *testing.T) {
 	h.c.mu.Lock()
 	for _, s := range h.c.streams {
 		s.up.cap = h2InitWindow
+		h.c.noteUp(s)
 	}
 	h.c.mu.Unlock()
 
