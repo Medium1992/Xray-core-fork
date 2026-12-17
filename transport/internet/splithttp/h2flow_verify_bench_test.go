@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"golang.org/x/net/http2"
 )
@@ -166,3 +167,5 @@ func TestFlowBenchStreamsAreGoverned(t *testing.T) {
 		t.Fatalf("governor did not account the replayed frames: %+v", s)
 	}
 }
+
+func (c *replayConn) SetWriteDeadline(time.Time) error { return nil }

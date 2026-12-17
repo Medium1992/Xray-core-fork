@@ -331,3 +331,5 @@ func pings(t *testing.T, b []byte) [][8]byte {
 func queuedBytes(c *flowConn) int {
 	return len(c.wqueue) + (h2FrameHeader+4)*len(c.wcredit)
 }
+
+func (c *scriptConn) SetWriteDeadline(time.Time) error { return nil }
