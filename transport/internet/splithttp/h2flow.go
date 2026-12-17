@@ -230,6 +230,22 @@ func (l *flowListener) Accept() (net.Conn, error) {
 	return fc.wrap(), nil
 }
 
+// flowConnKey keys the governor of a request's connection in its context,
+// see flowConnContext.
+type flowConnKey struct{}
+
+// flowConnContext gives the requests of a governed connection its governor,
+// so the handler can tell it a request was accepted, see requestAccepted.
+func flowConnContext(ctx context.Context, c net.Conn) context.Context {
+	switch fc := c.(type) {
+	case *flowConn:
+		return context.WithValue(ctx, flowConnKey{}, fc)
+	case flowTLSConn:
+		return context.WithValue(ctx, flowConnKey{}, fc.flowConn)
+	}
+	return ctx
+}
+
 // flowTLSConn is the governor over a TLS connection. It shows net/http the
 // TLS state and handshake, so the server treats it as TLS exactly as it would
 // the bare connection: it answers plaintext probes, picks the protocol by
@@ -779,8 +795,8 @@ type flowConn struct {
 	// it at half or more of their window; the client is never smallStep
 	// again.
 	smallStep, bulkStep bool
-	guard       *time.Timer
-	guardProbe  bool
+	guard               *time.Timer
+	guardProbe          bool
 	// guardArmed says the guard is set to fire for a stream that waits, at
 	// guardAt.
 	guardArmed bool
@@ -795,6 +811,12 @@ type flowConn struct {
 	peerGoverned, serverReplied bool
 	// pingTagged says a server has sent its tagged first PING, see flowPingTag.
 	pingTagged bool
+	// accepted says, on a server, that a request passed the XHTTP handler's
+	// checks, see requestAccepted: until then the server sends no PING.
+	accepted bool
+	// guardQueued says the guard's PING waits in wqueue: a guard that fires
+	// again before it is written sends no second one.
+	guardQueued bool
 	// resets are streams whose client sent past their window, to be reset.
 	resets []uint32
 	// group is what a client shares with its other connections to the server,
@@ -1190,9 +1212,15 @@ func (c *flowConn) NetConn() net.Conn {
 	return c.Conn
 }
 
+// flowAcceptAll makes every server connection count as accepted from the
+// start, see requestAccepted. Only tests that drive the governor without the
+// XHTTP handler set it.
+var flowAcceptAll bool
+
 func newFlowConn(c net.Conn, up, down flowLimit) *flowConn {
 	fc := &flowConn{
 		Conn:        c,
+		accepted:    flowAcceptAll,
 		up:          up,
 		down:        down,
 		streams:     make(map[uint32]*flowStream),
@@ -1355,9 +1383,10 @@ func (c *flowConn) readFrames(in, out []byte) []byte {
 		c.mode.Store(flowH2)
 	}
 	c.mu.Lock()
-	// A server pings only once the client preface is in: until then stock
-	// sends nothing but its SETTINGS.
-	c.pingReady = c.pingReady || (!c.client && c.settingsSent)
+	// A server pings only once the client preface is in and a request was
+	// accepted, see requestAccepted: until then stock sends nothing but its
+	// SETTINGS.
+	c.pingReady = c.pingReady || (!c.client && c.settingsSent && c.accepted)
 	c.fedAt = time.Time{}
 	out = c.rp.feed(in, out, (*flowReader)(c))
 	credit := len(c.wcredit) > 0
@@ -1398,6 +1427,11 @@ func (c *flowConn) Write(b []byte) (int, error) {
 func (c *flowConn) fromServer(in, out []byte) []byte {
 	c.mu.Lock()
 	c.fedAt = time.Time{}
+	// What waits in the queue goes ahead of the stack's frames: the tagged
+	// PING queued for an accepted request comes before its response.
+	if c.settingsSent && c.wp.atBoundary() {
+		out = c.queuedLocked(out)
+	}
 	out = c.wp.feed(in, out, (*flowWriter)(c))
 	c.mu.Unlock()
 	return out
@@ -1426,7 +1460,7 @@ func (c *flowConn) writeToServer(b []byte) (int, error) {
 
 // injectToClient queues frames for the client without ever waiting for a
 // write in progress: whoever holds wmu drains the queue after letting go.
-// Only the guard's PING comes this way, and only one is ever queued.
+// Nothing is queued while the queue holds something already.
 // Like creditClient it is a server's alone: a client arms no guard and
 // governs no upload, so writeToServer has no queue to drain after it.
 func (c *flowConn) injectToClient(frames []byte) {
@@ -1451,6 +1485,7 @@ func (c *flowConn) creditClient(id uint32, n int64) {
 func (c *flowConn) queuedLocked(out []byte) []byte {
 	out = append(out, c.wqueue...)
 	c.wqueue = nil
+	c.guardQueued = false
 	for id, n := range c.wcredit {
 		out = appendWindowUpdate(out, id, n)
 	}
@@ -1812,13 +1847,16 @@ type flowPing struct {
 // health checks do, and remembers it to recognize the ACK. The last
 // flowPingSlots are remembered, so a guard probe sent while a periodic PING
 // is due back does not make that one's ACK look foreign.
-// flowPingTag marks the first PING a governed server sends, with its first
-// SETTINGS: a governed client takes it, and no other early PING, for a
-// server that governs its downloads, see peerGoverned. The PING's payload is
-// inside TLS, but on plain TLS any client that connects sees it before its
-// first request; under REALITY a client that cannot authenticate never
-// reaches the governor.
+// flowPingTag marks the first PING a governed server sends, once the first
+// request passed the XHTTP handler's checks and ahead of its response, see
+// requestAccepted: a governed client takes it, and no other PING ahead of a
+// reply, for a server that governs its downloads, see peerGoverned. A client
+// that never sends a request the handler accepts, such as a probe on plain
+// TLS, sees no PING at all.
 const flowPingTag = 0x6b7a3f91
+
+// flowQueueMax bounds what the governor queues for a client, see wqueue.
+const flowQueueMax = 64 << 10
 
 func (c *flowConn) appendPingFrame(out []byte) []byte {
 	c.pingData = rand.Uint64()
@@ -1996,16 +2034,43 @@ func (c *flowConn) fireGuard() {
 	c.mu.Lock()
 	c.guardArmed = false
 	// A probe still queued behind a write in progress answers for this one
-	// too: another would be dropped, see injectToClient, and noted as sent.
-	if c.closed || c.downParked == 0 && !c.anyWaiting() || len(c.wqueue) > 0 {
+	// too. The PING is queued under the same lock that notes it as sent:
+	// resets queued meanwhile cannot leave a probe noted and never sent.
+	if c.closed || c.guardQueued || c.downParked == 0 && !c.anyWaiting() {
 		c.mu.Unlock()
 		return
 	}
 	c.guardProbe = true
 	c.pingSentAt = time.Now()
-	ping := c.appendPingFrame(nil)
+	c.wqueue = c.appendPingFrame(c.wqueue)
+	c.guardQueued = true
 	c.mu.Unlock()
-	c.injectToClient(ping)
+	c.wakeQueue()
+}
+
+// requestAccepted notes, on a server, that a request passed the XHTTP
+// handler's checks, and sends the first PING, tagged, see flowPingTag. Until
+// then the server sends no PING: a client that has not reached the handler,
+// such as a probe on plain TLS, sees nothing a stock server would not send.
+// The PING goes ahead of the request's response, see fromServer, so a
+// governed client still sees it before any reply.
+func (c *flowConn) requestAccepted() {
+	c.mu.Lock()
+	if c.client || c.accepted {
+		c.mu.Unlock()
+		return
+	}
+	c.accepted = true
+	if c.closed || c.broken || c.mode.Load() != flowH2 || !c.settingsSent {
+		c.mu.Unlock()
+		return
+	}
+	c.pingReady = true
+	now := time.Now()
+	c.pingSentAt, c.lastPing = now, now
+	c.wqueue = c.appendPingFrame(c.wqueue)
+	c.mu.Unlock()
+	c.wakeQueue()
 }
 
 // anyWaiting reports whether a stream still waits for credit: one that got
@@ -2420,6 +2485,15 @@ type flowReader flowConn
 
 func (r *flowReader) frame(f h2Frame) (drop bool) {
 	c := (*flowConn)(r)
+	// The client was told frames of at most the HTTP/2 default, see
+	// capFrameSize, while the stack takes larger ones: a larger DATA frame,
+	// which the governor may drop unseen, is the FRAME_SIZE_ERROR the stack
+	// would raise had it told the client itself. Other frames go on to the
+	// stack, which answers them as it does without the governor.
+	if !c.client && f.typ == h2Data && f.length > h2MinMaxFrameSize {
+		c.giveUp()
+		return false
+	}
 	switch f.typ {
 	case h2Headers:
 		s := c.stream(f.stream)
@@ -2469,6 +2543,12 @@ func (r *flowReader) frame(f h2Frame) (drop bool) {
 			// An empty frame takes no window and is past none, though a
 			// lowered window may leave what came before it past.
 			if up && f.length > 0 && s.upSent > int64(c.serverShown)+s.upForwarded {
+				// A client that keeps sending past its windows while it reads
+				// nothing would grow the queue of resets for it without end.
+				if len(c.wqueue)+len(c.resets)*(h2FrameHeader+4) >= flowQueueMax {
+					c.giveUp()
+					return false
+				}
 				c.resets = append(c.resets, f.stream)
 				c.drop(f.stream)
 				c.upConnSent -= int64(f.length)
@@ -2675,6 +2755,11 @@ type flowWriter flowConn
 
 func (w *flowWriter) frame(f h2Frame) (drop bool) {
 	c := (*flowConn)(w)
+	// As on the server, see flowReader.frame.
+	if c.client && f.typ == h2Data && f.length > h2MinMaxFrameSize {
+		c.giveUp()
+		return false
+	}
 	s := c.stream(f.stream)
 	switch f.typ {
 	case h2Data:
@@ -2728,7 +2813,7 @@ func (w *flowWriter) control(f h2Frame, header, payload, out []byte) []byte {
 			}
 			capFrameSize(payload)
 			c.settingsSent = true
-			c.pingReady = c.pingReady || (!c.client && c.mode.Load() == flowH2)
+			c.pingReady = c.pingReady || (!c.client && c.mode.Load() == flowH2 && c.accepted)
 			out = append(out, header...)
 			out = append(out, payload...)
 			if c.up.enabled() {
