@@ -741,8 +741,10 @@ type flowStream struct {
 	upForwarded   int64
 	downSent      int64
 	downForwarded int64
-	clientDone    bool
-	serverDone    bool
+	// upHeld is this stream's part of flowConn.upReading, see noteUp.
+	upHeld     int64
+	clientDone bool
+	serverDone bool
 }
 
 type flowConn struct {
@@ -885,9 +887,14 @@ type flowConn struct {
 	downEndedUnread     int64
 	downConnReturned    int64
 	downStreamsReturned int64
-	// downParked counts the parked streams, so that parkedHolds walks the
-	// streams only when there are some.
-	downParked int
+	// downParked counts the parked streams, downParkedCredit what they were
+	// forwarded past what they returned, see parkedHolds.
+	downParked       int
+	downParkedCredit int64
+	// upReading is what the uploads whose readers return credit may hold, see
+	// upConnRelease: kept as the streams change, since a walk over all of
+	// them for every credit costs a connection with hundreds a core.
+	upReading int64
 	// shownLimited says the server's stack was shown flowShownLimited for
 	// the client's initial window, see shownDown and downRelease.
 	shownLimited bool
@@ -1346,7 +1353,7 @@ func (c *flowConn) releaseLocked() {
 	}
 	c.streams = map[uint32]*flowStream{}
 	c.downOpen, c.downOpenForwarded, c.downOpenSent, c.downOpenReturned = 0, 0, 0, 0
-	c.downParked = 0
+	c.downParked, c.downParkedCredit, c.upReading = 0, 0, 0
 	c.opened = nil
 	c.wqueue = nil
 	clear(c.wcredit)
@@ -1551,9 +1558,22 @@ func (c *flowConn) finish(id uint32, s *flowStream) {
 func (c *flowConn) drop(id uint32) {
 	if s := c.streams[id]; s != nil {
 		c.endDown(s)
+		c.upReading -= s.upHeld
 	}
 	delete(c.streams, id)
 	delete(c.wcredit, id)
+}
+
+// noteUp brings upReading up to date with s: called whenever what s sent or
+// returned, its upload cap or its clientDone changed.
+func (c *flowConn) noteUp(s *flowStream) {
+	var held int64
+	// A finished upload needs no room, even while its response waits.
+	if !s.clientDone && s.up.returned > 0 {
+		held = max(int64(s.up.cap), s.upSent-s.up.returned)
+	}
+	c.upReading += held - s.upHeld
+	s.upHeld = held
 }
 
 // endDown takes s out of what the server may still send: it has finished the
@@ -1581,6 +1601,7 @@ func (c *flowConn) park(s *flowStream) {
 	if !s.down.parked {
 		s.down.parked = true
 		c.downParked++
+		c.downParkedCredit += s.downForwarded - s.down.returned
 	}
 }
 
@@ -1590,6 +1611,7 @@ func (c *flowConn) unpark(s *flowStream) {
 	if s.down.parked {
 		s.down.parked = false
 		c.downParked--
+		c.downParkedCredit -= s.downForwarded - s.down.returned
 	}
 }
 
@@ -1655,29 +1677,16 @@ func (c *flowConn) raiseLimit() int64 {
 	return min(limit, c.downConnHigh-point)
 }
 
-// parkedHolds is what parked downloads hold: of those not yet ended, and
-// of all.
-func (c *flowConn) parkedHolds() (open, all int64) {
-	if c.downParked == 0 {
-		return 0, 0
-	}
-	for _, s := range c.streams {
-		if s.down.parked {
-			held := int64(c.clientShown) + s.downForwarded - s.down.returned
-			all += held
-			if !s.serverDone {
-				open += held
-			}
-		}
-	}
-	return open, all
+// parkedHolds is what parked downloads hold. None of them has ended: endDown
+// unparks a download.
+func (c *flowConn) parkedHolds() int64 {
+	return int64(c.downParked)*int64(c.clientShown) + c.downParkedCredit
 }
 
 // liveHolds is what the client holds within the budget: all but parked
 // downloads.
 func (c *flowConn) liveHolds() int64 {
-	open, _ := c.parkedHolds()
-	return c.clientHolds() - open
+	return c.clientHolds() - c.parkedHolds()
 }
 
 // forwardDown hands the server rel of credit on s.
@@ -1685,6 +1694,9 @@ func (c *flowConn) forwardDown(s *flowStream, rel int64) {
 	s.downForwarded += rel
 	if !s.serverDone {
 		c.downOpenForwarded += rel
+	}
+	if s.down.parked {
+		c.downParkedCredit += rel
 	}
 }
 
@@ -1740,13 +1752,6 @@ func (c *flowConn) noteConnCredit(inc int64) {
 // what was granted before cannot be taken back and may still be spent, and
 // the allowance follows it up to the window the server really grants.
 func (c *flowConn) upConnRelease() int64 {
-	var reading int64
-	for _, s := range c.streams {
-		// A finished upload needs no room, even while its response waits.
-		if !s.clientDone && s.up.returned > 0 {
-			reading += max(int64(s.up.cap), s.upSent-s.up.returned)
-		}
-	}
 	// What the server has not read, from the connection's own counters: it
 	// returns connection credit for every byte a handler reads, also on a
 	// request the client has finished, where no stream credit comes back,
@@ -1754,7 +1759,7 @@ func (c *flowConn) upConnRelease() int64 {
 	unread := max(c.upConnSent-(c.upConnReturned-c.upConnGrant), 0)
 	bank := c.upConnReturned - c.upConnForwarded
 	window := h2InitWindow + c.upConnForwarded - c.upConnSent
-	return min(bank, flowConnFloor+reading-unread-window, h2MaxWindow)
+	return min(bank, flowConnFloor+c.upReading-unread-window, h2MaxWindow)
 }
 
 func (c *flowConn) appendUpConnRelease(out []byte) []byte {
@@ -2516,6 +2521,7 @@ func (r *flowReader) frame(f h2Frame) (drop bool) {
 		}
 		if s != nil && f.flags&h2FlagEndStream != 0 {
 			s.clientDone = true
+			c.noteUp(s)
 			c.finish(f.stream, s)
 		}
 	case h2Data:
@@ -2554,8 +2560,9 @@ func (r *flowReader) frame(f h2Frame) (drop bool) {
 			}
 			if f.flags&h2FlagEndStream != 0 {
 				s.clientDone = true
-				c.finish(f.stream, s)
 			}
+			c.noteUp(s)
+			c.finish(f.stream, s)
 		}
 	case h2RSTStream:
 		c.drop(f.stream)
@@ -2621,6 +2628,9 @@ func (r *flowReader) control(f h2Frame, header, payload, out []byte) []byte {
 		c.noteStep(s, inc, now)
 		s.down.creditedAt = now
 		s.down.returned += inc
+		if s.down.parked {
+			c.downParkedCredit -= inc
+		}
 		// Credit for an ended download's body, its stream still open for the
 		// upload, is that body read: it stays out of the streams' credit, so
 		// the connection credit that goes with it repays the body, see
@@ -2876,6 +2886,7 @@ func (w *flowWriter) control(f h2Frame, header, payload, out []byte) []byte {
 			s.up.cap = min(s.up.cap, flowUnconfirmedUp)
 		}
 		c.upLearned.note(now, c.up.init, s.up.cap)
+		c.noteUp(s)
 		if rel := c.upRelease(s); rel > 0 {
 			s.upForwarded += rel
 			out = appendWindowUpdate(out, f.stream, rel)

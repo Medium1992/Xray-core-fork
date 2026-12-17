@@ -187,7 +187,7 @@ func TestFlowSmallStepReaderPaceByWhatStoppedOnesHold(t *testing.T) {
 			}
 		}
 		var parked int64
-		h.locked(func(c *flowConn) { _, parked = c.parkedHolds() })
+		h.locked(func(c *flowConn) { parked = c.parkedHolds() })
 		id := uint32(2*stopped + 1)
 		open(id)
 		var last int64

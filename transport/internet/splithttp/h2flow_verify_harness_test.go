@@ -156,11 +156,18 @@ func (h *flowHarness) checkHolds() {
 func downCountersAgree(c *flowConn) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var open, forwarded, sent, returned int64
+	var open, forwarded, sent, returned, parkedHeld, reading int64
 	parked := 0
 	for _, s := range c.streams {
 		if s.down.parked {
+			if s.serverDone {
+				return fmt.Errorf("an ended download is parked")
+			}
 			parked++
+			parkedHeld += int64(c.clientShown) + s.downForwarded - s.down.returned
+		}
+		if !s.clientDone && s.up.returned > 0 {
+			reading += max(int64(s.up.cap), s.upSent-s.up.returned)
 		}
 		if !s.serverDone {
 			open++
@@ -175,6 +182,12 @@ func downCountersAgree(c *flowConn) error {
 	}
 	if parked != c.downParked {
 		return fmt.Errorf("%d streams parked, the connection counts %d", parked, c.downParked)
+	}
+	if got := c.parkedHolds(); got != parkedHeld {
+		return fmt.Errorf("parked streams hold %d, the connection counts %d", parkedHeld, got)
+	}
+	if reading != c.upReading {
+		return fmt.Errorf("uploads with a reader may hold %d, the connection counts %d", reading, c.upReading)
 	}
 	return nil
 }
