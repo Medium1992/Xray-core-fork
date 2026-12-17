@@ -2036,7 +2036,8 @@ func (c *flowConn) fireGuard() {
 	// A probe still queued behind a write in progress answers for this one
 	// too. The PING is queued under the same lock that notes it as sent:
 	// resets queued meanwhile cannot leave a probe noted and never sent.
-	if c.closed || c.guardQueued || c.downParked == 0 && !c.anyWaiting() {
+	// No PING goes out before a request is accepted, see requestAccepted.
+	if c.closed || !c.accepted || c.guardQueued || c.downParked == 0 && !c.anyWaiting() {
 		c.mu.Unlock()
 		return
 	}
@@ -2485,13 +2486,10 @@ type flowReader flowConn
 
 func (r *flowReader) frame(f h2Frame) (drop bool) {
 	c := (*flowConn)(r)
-	// The client was told frames of at most the HTTP/2 default, see
-	// capFrameSize, while the stack takes larger ones: a larger DATA frame,
-	// which the governor may drop unseen, is the FRAME_SIZE_ERROR the stack
-	// would raise had it told the client itself. Other frames go on to the
-	// stack, which answers them as it does without the governor.
+	// Past the frame size the client was told, which a governed server's
+	// stack holds to as well, see serverHTTP2Config: the stack has to see it
+	// to answer with its FRAME_SIZE_ERROR, so it is not dropped below.
 	if !c.client && f.typ == h2Data && f.length > h2MinMaxFrameSize {
-		c.giveUp()
 		return false
 	}
 	switch f.typ {
@@ -2755,11 +2753,6 @@ type flowWriter flowConn
 
 func (w *flowWriter) frame(f h2Frame) (drop bool) {
 	c := (*flowConn)(w)
-	// As on the server, see flowReader.frame.
-	if c.client && f.typ == h2Data && f.length > h2MinMaxFrameSize {
-		c.giveUp()
-		return false
-	}
 	s := c.stream(f.stream)
 	switch f.typ {
 	case h2Data:
