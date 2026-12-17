@@ -854,6 +854,10 @@ type flowConn struct {
 	// goaway is the connection error a stack without the governor would
 	// raise for what the governor gave the connection up for, sent before it
 	// closes, see endGivenUp; lastOpened the last stream the client opened.
+	// releaseDue says the download credit held back until a request was
+	// accepted goes to the stack at the client's next frame, see
+	// requestAccepted.
+	releaseDue bool
 	goaway     uint32
 	hasGoaway  bool
 	lastOpened uint32
@@ -2080,6 +2084,11 @@ func (c *flowConn) requestAccepted() {
 		return
 	}
 	c.accepted = true
+	// What the open streams were held to goes to the stack with the client's
+	// next frame: the ACK of the PING below at the latest, so a client that
+	// credits only past half its window is not left with the window the
+	// stack was shown.
+	c.releaseDue = true
 	if c.closed || c.broken || c.mode.Load() != flowH2 || !c.settingsSent {
 		c.mu.Unlock()
 		return
@@ -2802,6 +2811,22 @@ func appendRSTStream(out []byte, id, code uint32) []byte {
 func (r *flowReader) boundary(out []byte) []byte {
 	c := (*flowConn)(r)
 	out = c.appendResets(out)
+	if c.releaseDue && c.down.enabled() {
+		c.releaseDue = false
+		for id, s := range c.streams {
+			if s.serverDone {
+				continue
+			}
+			// As credit from the client would: a stream that ran out of the
+			// window the stack was shown no longer waits, so the guard is armed
+			// afresh, at the round trip measured since, when it runs out again.
+			if rel := c.downRelease(s); rel > 0 {
+				c.forwardDown(s, rel)
+				s.down.waiting, s.down.stuckSince = time.Time{}, time.Time{}
+				out = appendWindowUpdate(out, id, rel)
+			}
+		}
+	}
 	// Ahead of any credit: the server is to know the window before it is
 	// handed what the window holds.
 	if c.client && c.restock && c.clientInit != 0 {

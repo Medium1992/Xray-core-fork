@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/xtls/xray-core/common/log"
 	"golang.org/x/net/http2"
@@ -490,4 +491,68 @@ func (l *unacceptedListener) Accept() (net.Conn, error) {
 	fc := newFlowConn(c, testUp, testDown)
 	fc.accepted = false
 	return fc, nil
+}
+
+// TestFlowFirstDownloadDoesNotWaitForTheGuard: a client that credits only
+// past half its window (Chromium) gets the first download on a governed
+// connection without waiting for the guard: the credit held back until the
+// request was accepted goes out with its next frame.
+func TestFlowFirstDownloadDoesNotWaitForTheGuard(t *testing.T) {
+	const size = 1 << 20
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf, err := (&Config{H2Flow: &H2FlowConfig{Mode: 1}}).serverHTTP2Config()
+	if err != nil {
+		t.Fatal(err)
+	}
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	srv := &http.Server{
+		Protocols:   protocols,
+		HTTP2:       conf,
+		ConnContext: flowConnContext,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Context().Value(flowConnKey{}).(*flowConn).requestAccepted()
+			w.Write(make([]byte, size))
+		}),
+	}
+	go srv.Serve(&unacceptedListener{ln})
+	defer srv.Close()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	started := time.Now()
+	conn.Write(append([]byte(h2Preface), frames(func(fr *http2.Framer) {
+		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 6 << 20})
+		fr.WriteWindowUpdate(0, 15<<20-h2InitWindow)
+		fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: []byte{0x82, 0x86, 0x84, 0x41, 1, 'a'}, EndHeaders: true, EndStream: true})
+	})...))
+	fr := http2.NewFramer(conn, conn)
+	got := 0
+	for got < size {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			t.Fatalf("after %d bytes in %v: %v", got, time.Since(started), err)
+		}
+		switch f := f.(type) {
+		case *http2.DataFrame:
+			got += len(f.Data())
+		case *http2.PingFrame:
+			if !f.IsAck() {
+				fr.WritePing(true, f.Data)
+			}
+		case *http2.SettingsFrame:
+			if !f.IsAck() {
+				fr.WriteSettingsAck()
+			}
+		}
+	}
+	if took := time.Since(started); took > 400*time.Millisecond {
+		t.Fatalf("%d bytes took %v", size, took)
+	}
 }
