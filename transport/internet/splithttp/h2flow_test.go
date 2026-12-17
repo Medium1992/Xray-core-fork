@@ -921,6 +921,8 @@ type stallConn struct {
 	out     bytes.Buffer
 }
 
+func (c *stallConn) RemoteAddr() net.Addr { return &net.TCPAddr{} }
+
 func newStallConn() *stallConn {
 	return &stallConn{in: make(chan []byte, 16), closed: make(chan struct{})}
 }

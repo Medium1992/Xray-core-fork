@@ -381,8 +381,10 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 	httpClient2 := httpClient
 	xmuxClient2 := xmuxClient
 	if transportConfiguration.DownloadSettings != nil {
+		firstDial := false
 		globalDialerAccess.Lock()
 		if streamSettings.DownloadSettings == nil {
+			firstDial = true
 			streamSettings.DownloadSettings = common.Must2(internet.ToMemoryStreamConfig(transportConfiguration.DownloadSettings))
 			if streamSettings.SocketSettings != nil && streamSettings.SocketSettings.Penetrate {
 				streamSettings.DownloadSettings.SocketSettings = streamSettings.SocketSettings
@@ -403,6 +405,9 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 			requestURL2.Scheme = "http"
 		}
 		config2 := memory2.ProtocolSettings.(*Config)
+		if firstDial && httpVersion2 == "2" && transportConfiguration.leavesUngoverned(config2) {
+			errors.LogWarning(ctx, `XHTTP: "h2Flow" does not apply to "downloadSettings": set it in their own xhttpSettings too`)
+		}
 		requestURL2.Host = config2.Host
 		if requestURL2.Host == "" && tlsConfig2 != nil {
 			requestURL2.Host = tlsConfig2.ServerName

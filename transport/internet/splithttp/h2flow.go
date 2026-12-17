@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	xerrors "github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/platform"
 	"golang.org/x/net/http2"
 )
@@ -848,6 +849,8 @@ type flowConn struct {
 	pingReady    bool
 	closed       bool
 	broken       bool
+	// brokenWhy is giveUp's reason until it is logged, see endGivenUp.
+	brokenWhy string
 	// goneAway says the server sent GOAWAY, and goAwayLast is the last
 	// client stream it named: it takes up none past that.
 	goneAway   bool
@@ -1320,8 +1323,7 @@ func (c *flowConn) Read(b []byte) (int, error) {
 		}
 		putFlowBuf(buf, in)
 		if c.isBroken() {
-			c.Close()
-			return 0, errFlowGivenUp
+			return 0, c.endGivenUp()
 		}
 		m := copy(b, out)
 		if m < len(out) {
@@ -1368,8 +1370,10 @@ func (c *flowConn) releaseLocked() {
 // drops its state at once: the peer lowered its window below the credit
 // already handed on, sent past the window it was shown, or opened more
 // streams than the governor tracks.
-func (c *flowConn) giveUp() {
-	c.broken = true
+func (c *flowConn) giveUp(why string) {
+	if !c.broken {
+		c.broken, c.brokenWhy = true, why
+	}
 	c.releaseLocked()
 }
 
@@ -1417,8 +1421,7 @@ func (c *flowConn) Write(b []byte) (int, error) {
 	if c.isBroken() {
 		putFlowBuf(buf, out)
 		c.wmu.Unlock()
-		c.Close()
-		return 0, errFlowGivenUp
+		return 0, c.endGivenUp()
 	}
 	err := c.send(out)
 	putFlowBuf(buf, out)
@@ -1454,8 +1457,7 @@ func (c *flowConn) writeToServer(b []byte) (int, error) {
 	out := c.readFrames(b, (*buf)[:0])
 	if c.isBroken() {
 		putFlowBuf(buf, out)
-		c.Close()
-		return 0, errFlowGivenUp
+		return 0, c.endGivenUp()
 	}
 	err := c.send(out)
 	putFlowBuf(buf, out)
@@ -2467,6 +2469,20 @@ func (c *flowConn) changeInitialWindow(payload []byte, start int32, init, shown 
 // errFlowGivenUp ends a connection the governor gave up, see giveUp.
 var errFlowGivenUp = errors.New("http2 flow governor: connection given up")
 
+// endGivenUp closes a connection the governor gave up and says why once, for
+// whoever looks for the cause in the debug log.
+func (c *flowConn) endGivenUp() error {
+	c.mu.Lock()
+	why := c.brokenWhy
+	c.brokenWhy = ""
+	c.mu.Unlock()
+	if why != "" {
+		xerrors.LogDebug(context.Background(), "XHTTP h2Flow: closing the connection with ", c.RemoteAddr(), ": ", why)
+	}
+	c.Close()
+	return errFlowGivenUp
+}
+
 // isBroken reports whether the connection has to go, see giveUp.
 func (c *flowConn) isBroken() bool {
 	c.mu.Lock()
@@ -2505,7 +2521,7 @@ func (r *flowReader) frame(f h2Frame) (drop bool) {
 		// the governor.
 		if s == nil && f.stream%2 == 1 && !c.closed && !(c.goneAway && f.stream > c.goAwayLast) {
 			if len(c.streams) >= flowMaxStreams {
-				c.giveUp()
+				c.giveUp("the client opened more streams than the governor tracks")
 				return false
 			}
 			now := c.fedNow()
@@ -2531,7 +2547,7 @@ func (r *flowReader) frame(f h2Frame) (drop bool) {
 		// governor does, as the stack would with the windows shown.
 		up := !c.client && c.up.enabled()
 		if up && c.upConnSent > h2InitWindow+c.upConnForwarded {
-			c.giveUp()
+			c.giveUp("the client sent past the connection window")
 			return false
 		}
 		if s := c.stream(f.stream); s != nil {
@@ -2550,7 +2566,7 @@ func (r *flowReader) frame(f h2Frame) (drop bool) {
 				// A client that keeps sending past its windows while it reads
 				// nothing would grow the queue of resets for it without end.
 				if len(c.wqueue)+len(c.resets)*(h2FrameHeader+4) >= flowQueueMax {
-					c.giveUp()
+					c.giveUp("the client reads none of the resets queued for it")
 					return false
 				}
 				c.resets = append(c.resets, f.stream)
@@ -2582,7 +2598,7 @@ func (r *flowReader) control(f h2Frame, header, payload, out []byte) []byte {
 			if c.down.enabled() && !c.changeInitialWindow(payload, c.shownDown(initialWindow(payload)), &c.clientInit, &c.clientShown, func(s *flowStream) (int64, int64, bool) {
 				return s.down.returned, s.downForwarded, s.serverDone
 			}) {
-				c.giveUp()
+				c.giveUp("the client lowered its window below the credit handed on")
 				return out
 			}
 			capFrameSize(payload)
@@ -2811,7 +2827,7 @@ func (w *flowWriter) control(f h2Frame, header, payload, out []byte) []byte {
 			if c.up.enabled() && !c.changeInitialWindow(payload, max(c.up.init, flowShownUp), &c.serverInit, &c.serverShown, func(s *flowStream) (int64, int64, bool) {
 				return s.up.returned, s.upForwarded, s.clientDone
 			}) {
-				c.giveUp()
+				c.giveUp("the server lowered its window below the credit handed on")
 				return out
 			}
 			capFrameSize(payload)

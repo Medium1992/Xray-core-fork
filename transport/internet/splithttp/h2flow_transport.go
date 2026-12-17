@@ -1,6 +1,7 @@
 package splithttp
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 
@@ -25,6 +26,13 @@ func (c *Config) h2FlowOn() bool {
 		return false
 	}
 	return flowEnabled.Load()
+}
+
+// leavesUngoverned reports whether h2Flow, on for this outbound, does not
+// reach download, its downloadSettings over HTTP/2, which say nothing of it:
+// they are a config of their own and take nothing from this one.
+func (c *Config) leavesUngoverned(download *Config) bool {
+	return c.h2FlowOn() && download.GetH2Flow().GetMode() == 0 && !download.h2FlowOn()
 }
 
 // flowServerSendWindow is what a governed server lets one connection's client
@@ -112,6 +120,9 @@ func (c *Config) serverHTTP2Config() (*http.HTTP2Config, error) {
 		// The governor shows a client 16 KiB whatever is set here, see
 		// capFrameSize: the stack holds to the same, so that it refuses a
 		// larger frame.
+		if set := conf.MaxReadFrameSize; set != 0 && set != h2MinMaxFrameSize {
+			errors.LogWarning(context.Background(), "XHTTP: h2Params MaxReadFrameSize ", set, " is ignored: with h2Flow on it is ", h2MinMaxFrameSize)
+		}
 		conf.MaxReadFrameSize = h2MinMaxFrameSize
 		if conf.MaxReceiveBufferPerStream == 0 {
 			conf.MaxReceiveBufferPerStream = flowServerReceiveWindow

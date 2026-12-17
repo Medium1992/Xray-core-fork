@@ -18,6 +18,8 @@ type replayConn struct {
 	off  int
 }
 
+func (c *replayConn) RemoteAddr() net.Addr { return &net.TCPAddr{} }
+
 func (c *replayConn) Read(b []byte) (int, error) {
 	if c.off == len(c.data) {
 		c.off = 0
