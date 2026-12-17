@@ -17,6 +17,8 @@ type chunkConn struct {
 	rnd  *mrand.Rand
 }
 
+func (c *chunkConn) RemoteAddr() net.Addr { return &net.TCPAddr{} }
+
 func (c *chunkConn) Read(b []byte) (int, error) {
 	if len(c.data) == 0 {
 		return 0, net.ErrClosed

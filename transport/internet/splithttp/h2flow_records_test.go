@@ -22,6 +22,8 @@ type writeSizes struct {
 	sizes []int
 }
 
+func (c *writeSizes) RemoteAddr() net.Addr { return &net.TCPAddr{} }
+
 func (w *writeSizes) Write(b []byte) (int, error) {
 	w.mu.Lock()
 	w.sizes = append(w.sizes, len(b))

@@ -21,6 +21,8 @@ type captureConn struct {
 	out bytes.Buffer
 }
 
+func (c *captureConn) RemoteAddr() net.Addr { return &net.TCPAddr{} }
+
 func (c *captureConn) Write(b []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -26,6 +26,10 @@ type scriptConn struct {
 	failNext bool
 }
 
+func (c *scriptConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 443}
+}
+
 func (c *scriptConn) Read(b []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

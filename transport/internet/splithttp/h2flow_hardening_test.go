@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/xtls/xray-core/common/log"
 	"golang.org/x/net/http2"
 )
 
@@ -273,5 +275,104 @@ func TestFlowGuardProbeIsNotLostBehindResets(t *testing.T) {
 	c.wmu.Unlock()
 	if after != before {
 		t.Fatalf("a second probe was queued: %d bytes, then %d", before, after)
+	}
+}
+
+type logLines struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *logLines) Handle(msg log.Message) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, msg.String())
+}
+
+// with returns the lines that contain part.
+func (l *logLines) with(part string) (lines []string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, line := range l.lines {
+		if strings.Contains(line, part) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+func captureLog(t *testing.T) *logLines {
+	l := &logLines{}
+	log.RegisterHandler(l)
+	t.Cleanup(func() { log.RegisterHandler(&logLines{}) })
+	return l
+}
+
+// TestFlowGiveUpSaysWhyOnce: a connection the governor gives up leaves one
+// debug line with its peer and the reason.
+func TestFlowGiveUpSaysWhyOnce(t *testing.T) {
+	lines := captureLog(t)
+	h := newFlowHarness(t)
+	h.openStream(4 << 20)
+	for range 2 {
+		h.fromClient(func(fr *http2.Framer) { writeDataSplit(fr, 1, 2<<20) })
+		h.c.Write(frames(func(fr *http2.Framer) { fr.WriteSettingsAck() }))
+	}
+	if !h.c.isBroken() {
+		t.Fatal("a client past the connection window was not given up on")
+	}
+	got := lines.with("XHTTP h2Flow: closing")
+	if len(got) != 1 || !strings.Contains(got[0], "192.0.2.7:443: the client sent past the connection window") || !strings.Contains(got[0], "[Debug]") {
+		t.Fatalf("logged %q", got)
+	}
+}
+
+// TestFlowIgnoredFrameSizeIsWarnedAbout: h2Params' frame size has no effect
+// with h2Flow on, and only then is said to be ignored.
+func TestFlowIgnoredFrameSizeIsWarnedAbout(t *testing.T) {
+	for _, tc := range []struct {
+		mode   int32
+		params string
+		warn   bool
+	}{
+		{1, `{"MaxReadFrameSize": 1048576}`, true},
+		{1, `{"MaxReadFrameSize": 16384}`, false},
+		{1, `{"MaxConcurrentStreams": 100}`, false},
+		{2, `{"MaxReadFrameSize": 1048576}`, false},
+	} {
+		lines := captureLog(t)
+		c := &Config{H2Flow: &H2FlowConfig{Mode: tc.mode}, H2Params: []byte(tc.params)}
+		if _, err := c.serverHTTP2Config(); err != nil {
+			t.Fatal(err)
+		}
+		if got := lines.with("MaxReadFrameSize"); (len(got) == 1) != tc.warn || len(got) > 1 {
+			t.Errorf("mode %d, %s: logged %q", tc.mode, tc.params, got)
+		}
+	}
+}
+
+// TestFlowLeavesDownloadSettingsUngoverned: h2Flow does not reach
+// downloadSettings that say nothing of it.
+func TestFlowLeavesDownloadSettingsUngoverned(t *testing.T) {
+	flow := func(mode int32) *Config { return &Config{H2Flow: &H2FlowConfig{Mode: mode}} }
+	for _, tc := range []struct {
+		name         string
+		outer, inner *Config
+		want         bool
+	}{
+		{"on, unset", flow(1), &Config{}, true},
+		{"on, only windows set", flow(1), flow(0), true},
+		{"on, on", flow(1), flow(1), false},
+		{"on, off", flow(1), flow(2), false},
+		{"unset, unset", &Config{}, &Config{}, false},
+	} {
+		if got := tc.outer.leavesUngoverned(tc.inner); got != tc.want {
+			t.Errorf("%s: %v", tc.name, got)
+		}
+	}
+	defer flowEnabled.Store(flowEnabled.Load())
+	flowEnabled.Store(true)
+	if flow(1).leavesUngoverned(&Config{}) {
+		t.Error("the environment turns it on for both")
 	}
 }
