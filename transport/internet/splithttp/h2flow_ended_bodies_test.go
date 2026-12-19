@@ -19,20 +19,22 @@ const stockGoStream = 4 << 20
 // stockGoClient opens 21 downloads on a stock Go client's windows; the
 // first reads 16 KiB and returns it, as stock Go does.
 func stockGoClient(t *testing.T) *flowHarness {
-	return stockGoClientWith(t, true)
+	return stockGoClientWith(t, true, flowGoConnWindow)
 }
 
 // stockGoClientWith is stockGoClient; with connSmall the client returns the
 // first 16 KiB on the connection too, which shows it credits the connection
 // in small steps (a Go client); without, it never credits the connection
-// (Chromium's, at half a window).
-func stockGoClientWith(t *testing.T, connSmall bool) *flowHarness {
+// (Chromium's, at half a window). conn is the connection window it opens
+// with: Go's own, or another to keep the reserves of a client without Go's
+// windows, see goWindows.
+func stockGoClientWith(t *testing.T, connSmall bool, conn uint32) *flowHarness {
 	h := newFlowHarnessWindow(t, flowServerSendWindow)
 	h.track()
 	h.manualGuard()
 	h.fromClient(func(fr *http2.Framer) {
 		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: stockGoStream})
-		fr.WriteWindowUpdate(0, 1<<30)
+		fr.WriteWindowUpdate(0, conn)
 	})
 	receiveAndAck(t, h, h.fromServer(func(fr *http2.Framer) {
 		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 6 << 20})
@@ -104,13 +106,13 @@ func TestFlowStoppedReadersKeepAnAggregateBound(t *testing.T) {
 		}
 		unread += n
 	}
-	// The limit, the budget and three reserves of one window of the
-	// client's each (16 MiB), and every stream's frame: none of the readers
-	// returned credit, so the guard raised them towards where a reader that
-	// credits at half its window, or later, would, while the limit had room.
+	// The limit, two budgets for Go's windows (8 MiB), and every stream's
+	// frame: none of the readers returned credit, so the guard raised them
+	// towards where a reader that credits at half its window, or later,
+	// would, while the limit had room.
 	var limit, floors int64
 	h.locked(func(c *flowConn) { limit, floors = c.clientLimit(), int64(len(c.streams))*h2InitWindow })
-	if limit != flowServerSendWindow+3*stockGoStream {
+	if limit != 2*flowServerSendWindow {
 		t.Fatalf("the limit is %d", limit)
 	}
 	bound := limit + floors
@@ -124,8 +126,8 @@ func TestFlowStoppedReadersKeepAnAggregateBound(t *testing.T) {
 // the first 16 KiB, and returns what the client got and how many ended.
 // With readLater the application reads the ended bodies after all and, as
 // a Go client, returns them on the connection only.
-func endedBodies(t *testing.T, body int64, readLater, connSmall bool) (received, ended int64, h *flowHarness) {
-	h = stockGoClientWith(t, connSmall)
+func endedBodies(t *testing.T, body int64, readLater, connSmall bool, conn uint32) (received, ended int64, h *flowHarness) {
+	h = stockGoClientWith(t, connSmall, conn)
 	credited := int64(16 << 10)
 	for range 100 {
 		for id, unread := range unreadEach(h) {
@@ -159,7 +161,7 @@ func TestFlowEndedBodiesCountAgainstTheLimit(t *testing.T) {
 		connSmall bool
 	}{{1 << 20, true}, {3 << 20, true}, {4 << 20, true}, {1 << 20, false}} {
 		t.Run(fmt.Sprintf("%d small %v", tc.body, tc.connSmall), func(t *testing.T) {
-			received, ended, h := endedBodies(t, tc.body, false, tc.connSmall)
+			received, ended, h := endedBodies(t, tc.body, false, tc.connSmall, flowGoConnWindow)
 			// The limit (the budget and three reserves) and every stream's
 			// frame. A client that does not credit the connection in small
 			// steps shows no ended body read on it: what ended downloads
@@ -179,9 +181,12 @@ func TestFlowEndedBodiesCountAgainstTheLimit(t *testing.T) {
 // whose reader never returned credit. The first one's did, and then held
 // more than it held then over a guard round without returning any: its
 // reader stopped, and it gets no more than the trickle a parked download
-// gets.
+// gets. On a client without Go's windows, whose limit has three reserves:
+// with Go's two budgets, the twenty spread what stays of the second over
+// them and none gets to its end, but a Go client returns the credit of a body
+// not yet ended on its stream as well, which this one does not.
 func TestFlowEndedBodiesReadFreeTheLimit(t *testing.T) {
-	_, ended, h := endedBodies(t, 3<<20, true, true)
+	_, ended, h := endedBodies(t, 3<<20, true, true, flowGoConnWindow-1)
 	if ended != 20 {
 		t.Fatalf("%d of 20 responses got through", ended)
 	}

@@ -1658,8 +1658,12 @@ func (c *flowConn) totalHolds() int64 {
 // share the budget; those that went quiet hold the rest. 16 MiB with the
 // defaults and Go's 4 MiB stream window. A smallStep client holds what it
 // has not read, so three budgets at most (12 MiB), or the budget and one
-// window of the client's, up to 6 MiB, where that is more.
+// window of the client's, up to 6 MiB, where that is more. A client with
+// Go's windows holds two budgets, see goWindows.
 func (c *flowConn) clientLimit() int64 {
+	if c.goWindows() && c.sendWindow > 0 {
+		return 2 * c.sendWindow
+	}
 	if c.smallStep && c.sendWindow > 0 {
 		// Credit comes back as the client reads, so what it holds is in its
 		// memory, or will be once its reader stops: what readers have in
@@ -1676,6 +1680,25 @@ func (c *flowConn) clientLimit() int64 {
 	}
 	reserve := max(c.sendWindow, int64(c.clientInit))
 	return c.sendWindow + 3*reserve
+}
+
+// flowGoStreamWindow and flowGoConnWindow are the windows a Go client
+// announces unless set otherwise (x/net's transportDefaultStreamFlow and
+// transportDefaultConnFlow): what no browser announces.
+const (
+	flowGoStreamWindow = 4 << 20
+	flowGoConnWindow   = 1 << 30
+)
+
+// goWindows is whether the client announced a Go client's windows. Such a
+// client returns credit as it reads, so all it holds is unread in its memory,
+// and it never credits at half a browser's window: it needs no room for one.
+// It holds two budgets, not three: readers keep the whole budget while those
+// that stopped hold up to one, and a frame each past that. A limit of the
+// budget alone, as h2Flow had before it had reserves, leaves every other
+// download a frame a guard round behind a single paused one.
+func (c *flowConn) goWindows() bool {
+	return c.clientInit == flowGoStreamWindow && c.downConnHigh == flowGoConnWindow
 }
 
 // raiseLimit is the limit within which the guard raises a parked download:
