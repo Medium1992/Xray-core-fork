@@ -10,8 +10,8 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 const (
@@ -119,6 +119,7 @@ func craftedTLSRecords() []byte {
 	const helloLen, recordLen, records = 32000, 4000, 9
 	message := make([]byte, records*recordLen)
 	message[0], message[1], message[2], message[3] = 0x01, byte(helloLen>>16), byte(helloLen>>8), byte(helloLen&0xff)
+	message[4], message[5] = 0x03, 0x03
 	var out []byte
 	for i := 0; i < records; i++ {
 		out = append(out, 0x16, 0x03, 0x01, byte(recordLen>>8), byte(recordLen&0xff))

@@ -51,7 +51,6 @@ func TestFlowFinishedPICutNotCounted(t *testing.T) {
 	h, s := queuedDownload(t)
 	h.fromServer(func(fr *http2.Framer) { fr.WriteData(1, true, nil) })
 	h.c.mu.Lock()
-	h.c.incremental = true
 	h.c.kstat.rtt = 110 * time.Millisecond
 	s.down.flat = flowFullRounds
 	s.down.mark = time.Now().Add(-200 * time.Millisecond)
@@ -95,38 +94,6 @@ func TestFlowLongQueueCutRounding(t *testing.T) {
 		h.c.mu.Unlock()
 		if got, want := credit(h, s), before/4*3; got != want {
 			t.Fatalf("cap %d cut at full gain to %d, want %d", before, got, want)
-		}
-	}
-}
-
-// TestFlowCoarseClientCutAboveHalfWindow has a client that credits in large
-// steps, one that may wait for half of its 4 MiB window before it credits,
-// beside a long queue: cut after cut takes its cap no lower than half that
-// window and the credit the guard adds, where the download would stop until
-// the guard lifts it. A client that credits in small steps is cut on down.
-func TestFlowCoarseClientCutAboveHalfWindow(t *testing.T) {
-	for _, step := range []uint32{128 << 10, 4 << 10} {
-		h, s := queuedDownload(t)
-		h.c.mu.Lock()
-		s.down.cap = 4 << 20
-		floor := int32(h.c.clientInit/2 + flowSmallCredit)
-		h.c.mu.Unlock()
-		var low int32 = 4 << 20
-		for range 8 {
-			h.c.mu.Lock()
-			s.down.qAt = time.Time{}
-			h.c.mu.Unlock()
-			h.fromClient(func(fr *http2.Framer) { fr.WriteWindowUpdate(1, step) })
-			h.c.mu.Lock()
-			low = min(low, s.down.cap)
-			h.c.mu.Unlock()
-		}
-		coarse := step >= flowSmallCredit
-		if coarse && low < floor {
-			t.Fatalf("a client crediting %d at a time was cut to %d, under half its window and the guard's credit, %d", step, low, floor)
-		}
-		if !coarse && low >= floor {
-			t.Fatalf("a client crediting %d at a time was held at %d, not cut under %d", step, low, floor)
 		}
 	}
 }

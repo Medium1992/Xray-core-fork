@@ -56,7 +56,7 @@ func TestServerHTTP2Config(t *testing.T) {
 		{
 			name:    "invalid h2Params",
 			config:  &Config{H2Params: []byte(`{"MaxConcurrentStreams":`)},
-			wantErr: "failed to parse h2Params",
+			wantErr: "failed to parse HTTP2Config",
 		},
 		{
 			name:    "governed stream limit above what the governor tracks",
@@ -111,7 +111,7 @@ func TestListenXHInvalidH2ParamsReleasesAddress(t *testing.T) {
 	listen, err := ListenXH(context.Background(), net.LocalHostIP, port, &internet.MemoryStreamConfig{
 		ProtocolName:     "splithttp",
 		ProtocolSettings: &Config{Path: "shs", H2Params: []byte(`not json`)},
-	}, func(conn stat.Connection) { conn.Close() })
+	}, func(_ context.Context, conn stat.Connection) { conn.Close() })
 	if err == nil {
 		listen.Close()
 		t.Fatal("ListenXH accepted an invalid h2Params")
@@ -131,7 +131,7 @@ func TestH2ParamsReachServerSettings(t *testing.T) {
 		ProtocolName: "splithttp",
 		ProtocolSettings: &Config{Path: "shs", H2Flow: &H2FlowConfig{Mode: 2}, H2Params: []byte(
 			`{"MaxConcurrentStreams":77,"MaxReceiveBufferPerStream":3145728,"MaxReceiveBufferPerConnection":5242880}`)},
-	}, func(conn stat.Connection) { conn.Close() })
+	}, func(_ context.Context, conn stat.Connection) { conn.Close() })
 	common.Must(err)
 	defer listen.Close()
 

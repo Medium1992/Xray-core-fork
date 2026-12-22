@@ -15,8 +15,7 @@ func queuedDownload(t *testing.T) (h *flowHarness, s *flowStream) {
 	const id = 1
 	h = newFlowHarness(t)
 	t.Cleanup(func() { h.c.Close() })
-	h.track()
-	h.openStream(4 << 20)
+	h.start()
 	h.fromServer(func(fr *http2.Framer) { writeDataSplit(fr, id, 200<<10) })
 	h.c.mu.Lock()
 	defer h.c.mu.Unlock()
@@ -62,7 +61,7 @@ func TestFlowNoQueueCutsStopsPI(t *testing.T) {
 	for _, noCuts := range []bool{false, true} {
 		h, s := queuedDownload(t)
 		h.c.mu.Lock()
-		h.c.noQueueCuts, h.c.incremental = noCuts, true
+		h.c.noQueueCuts = noCuts
 		h.c.kstat.rtt = 110 * time.Millisecond
 		s.down.flat = flowFullRounds
 		s.down.mark = time.Now().Add(-200 * time.Millisecond)
@@ -129,7 +128,6 @@ func TestFlowShareLeavesOutsideStreams(t *testing.T) {
 	h.openRequest(3)
 	h.fromServer(func(fr *http2.Framer) { writeDataSplit(fr, 3, 200<<10) })
 	h.c.mu.Lock()
-	h.c.incremental = true
 	h.c.kstat.rtt = 110 * time.Millisecond
 	s3 := h.c.streams[3]
 	s3.down.cap = 1 << 20
@@ -156,7 +154,6 @@ func TestFlowCutsAreCounted(t *testing.T) {
 		h, s := queuedDownload(t)
 		h.c.mu.Lock()
 		if viaPI {
-			h.c.incremental = true
 			h.c.kstat.rtt = 110 * time.Millisecond
 			s.down.flat = flowFullRounds
 			s.down.mark = time.Now().Add(-200 * time.Millisecond)

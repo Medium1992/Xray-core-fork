@@ -74,18 +74,20 @@ func (x *RangeConfig) GetTo() int32 {
 	return 0
 }
 
-// H2FlowConfig tunes HTTP/2 flow control on XHTTP connections over TCP.
+// H2FlowConfig tunes HTTP/2 flow control on an XHTTP inbound over TCP. The
+// governor holds the downloads of clients with the windows of Go's own HTTP/2
+// client, as Xray had before v26.12.22, and leaves every other client alone.
 type H2FlowConfig struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// 0 follows XRAY_XHTTP_FLOW, 1 turns the governor on, 2 turns it off.
 	Mode int32 `protobuf:"varint,1,opt,name=mode,proto3" json:"mode,omitempty"`
-	// Receive windows this side grants: per stream and per connection.
-	// 0 keeps the default.
+	// Receive windows the server grants every client's uploads: per stream and
+	// per connection. 0 keeps the default.
 	MaxStreamReceiveWindow     int32 `protobuf:"varint,2,opt,name=maxStreamReceiveWindow,proto3" json:"maxStreamReceiveWindow,omitempty"`
 	MaxConnectionReceiveWindow int32 `protobuf:"varint,3,opt,name=maxConnectionReceiveWindow,proto3" json:"maxConnectionReceiveWindow,omitempty"`
-	// What one connection's client may hold of this server's data: unread
-	// data plus unused window, over all its streams. 0 keeps the default,
-	// -1 lifts the limit.
+	// What the downloads that go on may hold on one connection of a governed
+	// client; with those whose readers stopped it holds twice that. 0 keeps the
+	// default, -1 lifts the limit.
 	MaxConnectionSendWindow int32 `protobuf:"varint,4,opt,name=maxConnectionSendWindow,proto3" json:"maxConnectionSendWindow,omitempty"`
 	// true leaves the queue on the path to TCP: a governed server does not cut
 	// its downloads against it. Their windows still follow their readers.

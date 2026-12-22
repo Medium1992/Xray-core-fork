@@ -17,11 +17,8 @@ import (
 
 // While a TLS handshake hangs, for example because a censor drops the flow
 // after the ClientHello, the HTTP/2 client must wait on its one pending dial.
-// Go 1.27 made x/net's http2.Transport wrap net/http, which before x/net
-// v0.60.0 dialed once per waiting request; that defeats xmux.maxConnections
-// and produces the connection burst censors block on. Builds use
-// -tags http2legacy, which keeps x/net's own connection pool
-// (XTLS/Xray-core#6797).
+// One dial per waiting request would defeat xmux.maxConnections and produce
+// the connection burst censors block on (XTLS/Xray-core#6797).
 func TestHTTP2ClientSharesOneDialWhileHandshakeHangs(t *testing.T) {
 	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -59,16 +56,13 @@ func TestHTTP2ClientSharesOneDialWhileHandshakeHangs(t *testing.T) {
 	})
 
 	streamSettings := &internet.MemoryStreamConfig{
-		ProtocolName:     protocolName,
+		ProtocolName:     "xhttp",
 		ProtocolSettings: &Config{},
 		SecurityType:     "tls",
 		SecuritySettings: &tls.Config{ServerName: "localhost", Fingerprint: "chrome"},
 	}
 	port := listener.Addr().(*stdnet.TCPAddr).Port
-	client := createHTTPClient(net.TCPDestination(net.LocalHostIP, net.Port(port)), streamSettings).(*DefaultDialerClient)
-	if client.httpVersion != "2" {
-		t.Fatalf("XHTTP client chose HTTP/%s, want HTTP/2", client.httpVersion)
-	}
+	client := createHTTPClient(t.Context(), net.TCPDestination(net.LocalHostIP, net.Port(port)), streamSettings, nil).(*DefaultDialerClient)
 
 	const requests = 16
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -89,6 +83,6 @@ func TestHTTP2ClientSharesOneDialWhileHandshakeHangs(t *testing.T) {
 	waiting.Wait()
 
 	if dials := accepted.Load(); dials != 1 {
-		t.Fatalf("%d requests waiting on a hung TLS handshake opened %d TCP connections, want 1; build with -tags http2legacy (XTLS/Xray-core#6797)", requests, dials)
+		t.Fatalf("%d requests waiting on a hung TLS handshake opened %d TCP connections, want 1", requests, dials)
 	}
 }

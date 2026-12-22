@@ -35,7 +35,14 @@ var (
 )
 
 func IsValidTLSVersion(major, minor byte) bool {
-	return major == 3
+	if major != 3 {
+		return false
+	}
+	// 1 = TLS 1.0, 4 = TLS 1.3
+	if minor < 1 || minor > 4 {
+		return false
+	}
+	return true
 }
 
 // ReadClientHello returns server name (if any) from TLS client hello message.
@@ -175,19 +182,33 @@ func normalizeServerName(value []byte) string {
 }
 
 func SniffTLS(b []byte) (*SniffHeader, error) {
-	if len(b) < 5 {
+	if len(b) < 11 {
 		return nil, common.ErrNoClue
 	}
-
-	if b[0] != 0x16 /* TLS Handshake */ {
+	// Record type: Handshake
+	if b[0] != 0x16 {
 		return nil, errNotTLS
 	}
+	// Record version
 	if !IsValidTLSVersion(b[1], b[2]) {
 		return nil, errNotTLS
 	}
+	// Message type: ClientHello
+	if b[5] != 0x01 {
+		return nil, errNotClientHello
+	}
 	headerLen := int(binary.BigEndian.Uint16(b[3:5]))
+	// Handshake version, unless the first record ends before it
+	if headerLen >= 6 && !IsValidTLSVersion(b[9], b[10]) {
+		return nil, errNotTLS
+	}
+	// TLS maximum record length
+	if headerLen > 16384 {
+		return nil, errNotTLS
+	}
+	// In rare cases, the record might still be incomplete after 2 read operations
 	if 5+headerLen > len(b) {
-		return nil, common.ErrNoClue
+		return nil, protocol.ErrProtoNeedMoreData
 	}
 
 	hello := b[5 : 5+headerLen]

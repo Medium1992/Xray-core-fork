@@ -110,7 +110,7 @@ func TestFlowRebaseWhereGainFroze(t *testing.T) {
 		caps   []int32
 		rebase bool
 	}{
-		{"path moved", func(time.Duration) time.Duration { return newPathRTT }, []int32{flowStartWindow, 512 << 10}, true},
+		{"path moved", func(time.Duration) time.Duration { return newPathRTT }, []int32{256 << 10, 512 << 10}, true},
 		{"path moved with jitter", func(since time.Duration) time.Duration {
 			// A triangle of ±8 ms around 70 ms, 400 ms round.
 			const amp = 8 * time.Millisecond
@@ -120,7 +120,7 @@ func TestFlowRebaseWhereGainFroze(t *testing.T) {
 				off = -3*amp + 2*amp*p/(200*time.Millisecond)
 			}
 			return 70*time.Millisecond + off
-		}, []int32{flowStartWindow, 512 << 10}, true},
+		}, []int32{256 << 10, 512 << 10}, true},
 		// From 512 KiB the cap stays over twice init as it follows the round
 		// trip: it is the queue that does not stand that tells this from a
 		// path.
@@ -135,7 +135,6 @@ func TestFlowRebaseWhereGainFroze(t *testing.T) {
 			h, s := queuedDownload(t)
 			now := time.Unix(1000, 0)
 			h.c.mu.Lock()
-			h.c.incremental = true
 			h.c.rttBase = oldMinRTT
 			s.down.cap = startCap
 			s.down.flat = flowFullRounds
@@ -148,7 +147,7 @@ func TestFlowRebaseWhereGainFroze(t *testing.T) {
 				h.c.kstat = tcpStats{rtt: oldMinRTT + flowPIMinSet, minRTT: oldMinRTT, rttVar: time.Millisecond, inFlight: int64(s.down.cap)}
 				h.c.rebase(now)
 				s.down.returned += int64(s.down.cap)
-				h.c.governDown(now, s)
+				h.c.govern(now, s)
 				h.c.mu.Unlock()
 			}
 			// The round trip rises; the kernel's min_rtt stays. The download
@@ -160,7 +159,7 @@ func TestFlowRebaseWhereGainFroze(t *testing.T) {
 				h.c.kstat = tcpStats{rtt: rtt, minRTT: oldMinRTT, rttVar: time.Millisecond, inFlight: int64(s.down.cap)}
 				h.c.rebase(now)
 				s.down.returned += int64(s.down.cap) * int64(oldMinRTT) / int64(rtt)
-				h.c.governDown(now, s)
+				h.c.govern(now, s)
 				h.c.mu.Unlock()
 			}
 			h.c.mu.Lock()

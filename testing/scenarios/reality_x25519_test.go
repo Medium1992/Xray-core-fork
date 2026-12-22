@@ -10,6 +10,7 @@ import (
 	"github.com/xtls/xray-core/app/log"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common"
+	clog "github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
@@ -23,8 +24,8 @@ import (
 	"github.com/xtls/xray-core/proxy/vless/outbound"
 	"github.com/xtls/xray-core/testing/servers/tcp"
 	"github.com/xtls/xray-core/transport/internet"
+	transtcp "github.com/xtls/xray-core/transport/internet/raw"
 	"github.com/xtls/xray-core/transport/internet/reality"
-	transtcp "github.com/xtls/xray-core/transport/internet/tcp"
 )
 
 // TestVlessRealityAllowX25519 connects through REALITY with a fingerprint
@@ -49,8 +50,8 @@ func TestVlessRealityAllowX25519(t *testing.T) {
 	}
 }
 
-// realityTarget serves TLS 1.3 for localhost, as REALITY's target.
-func realityTarget(t *testing.T) net.Destination {
+// realityTLSTarget serves TLS 1.3 for localhost, as REALITY's target.
+func realityTLSTarget(t *testing.T) net.Destination {
 	t.Helper()
 	ct, _ := cert.MustGenerate(nil, cert.DNSNames("localhost"))
 	certPEM, keyPEM := ct.ToPEM()
@@ -91,7 +92,7 @@ func realityX25519Conn(t *testing.T, fingerprint string, allow bool) error {
 	dest, err := tcpServer.Start()
 	common.Must(err)
 	defer tcpServer.Close()
-	target := realityTarget(t)
+	target := realityTLSTarget(t)
 
 	userID := protocol.NewID(uuid.New())
 	serverPort := tcp.PickPort()
@@ -102,7 +103,8 @@ func realityX25519Conn(t *testing.T, fingerprint string, allow bool) error {
 	serverConfig := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&log.Config{
-				ErrorLogType: log.LogType_None,
+				ErrorLogLevel: clog.Severity_Warning,
+				ErrorLogType:  log.LogType_Console,
 			}),
 		},
 		Inbound: []*core.InboundHandlerConfig{
@@ -139,7 +141,7 @@ func realityX25519Conn(t *testing.T, fingerprint string, allow bool) error {
 		Outbound: []*core.OutboundHandlerConfig{
 			{
 				ProxySettings: serial.ToTypedMessage(&freedom.Config{
-					FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+					Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 				}),
 			},
 		},
@@ -149,7 +151,8 @@ func realityX25519Conn(t *testing.T, fingerprint string, allow bool) error {
 	clientConfig := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&log.Config{
-				ErrorLogType: log.LogType_None,
+				ErrorLogLevel: clog.Severity_Warning,
+				ErrorLogType:  log.LogType_Console,
 			}),
 		},
 		Inbound: []*core.InboundHandlerConfig{

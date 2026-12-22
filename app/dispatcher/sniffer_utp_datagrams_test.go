@@ -8,7 +8,7 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 )
 
 // A uTP SYN is a whole datagram. Several datagrams queued before the first
@@ -63,7 +63,7 @@ func TestSniffUTPRejectsDataInTheFirstDatagram(t *testing.T) {
 	ctx := snifferContext()
 	first := append(vUTPSYN(), "data"...)
 	datagrams := [][]byte{first, vUTPSYN()}
-	result, err := NewSniffer(ctx).SniffDatagrams(ctx, bytes.Join(datagrams, nil), datagrams, net.Network_UDP)
+	result, err := NewSniffer(nil).SniffDatagrams(ctx, bytes.Join(datagrams, nil), datagrams, net.Network_UDP)
 	if err == nil && result.Protocol() == "bittorrent" {
 		t.Fatal("SYN with data in its datagram classified as bittorrent")
 	}

@@ -2,21 +2,17 @@ package splithttp
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 
 	"github.com/xtls/xray-core/common/errors"
-
-	"golang.org/x/net/http2"
 )
 
-// flowServerReceiveWindow is what a governed server grants for uploads unless
-// configured otherwise: the most Linux autotuning lets one TCP socket buffer
-// (tcp_rmem). Go's own 1 MiB per connection caps every upload on it at
-// 1 MiB per round trip; the governor still holds the window to what is read.
+// flowServerReceiveWindow is what a server with h2Flow on grants for uploads
+// unless configured otherwise: the most Linux autotuning lets one TCP socket
+// buffer (tcp_rmem). Go's own 1 MiB caps every upload at 1 MiB per round trip.
 const flowServerReceiveWindow = 6 << 20
 
-// h2FlowOn reports whether the governor runs on this inbound or outbound:
+// h2FlowOn reports whether the governor runs on this inbound:
 // "h2Flow.enabled" if set, XRAY_XHTTP_FLOW=on otherwise.
 func (c *Config) h2FlowOn() bool {
 	switch c.GetH2Flow().GetMode() {
@@ -28,22 +24,16 @@ func (c *Config) h2FlowOn() bool {
 	return flowEnabled.Load()
 }
 
-// leavesUngoverned reports whether h2Flow, on for this outbound, does not
-// reach download, its downloadSettings over HTTP/2, which say nothing of it:
-// they are a config of their own and take nothing from this one.
-func (c *Config) leavesUngoverned(download *Config) bool {
-	return c.h2FlowOn() && download.GetH2Flow().GetMode() == 0 && !download.h2FlowOn()
-}
-
-// flowServerSendWindow is what a governed server lets one connection's client
-// hold of its data unless configured otherwise: the window a Go client grants
-// one stream. A client under a memory limit, such as a phone's network
-// extension, holds a few connections of that and stays within tens of MiB.
+// flowServerSendWindow is the budget of a governed connection unless
+// configured otherwise: the window a Go client grants one stream. A client
+// under a memory limit, such as a phone's network extension, holds a few
+// connections of twice that and stays within tens of MiB.
 const flowServerSendWindow = 4 << 20
 
-// h2SendWindow returns what one connection's client may hold of a governed
-// server's data, 0 for no limit: "h2Flow.maxConnectionSendWindow", where -1
-// lifts the limit and unset means flowServerSendWindow.
+// h2SendWindow returns what the downloads that go on may hold together on one
+// connection of a governed server, 0 for no limit:
+// "h2Flow.maxConnectionSendWindow", where -1 lifts the limit and unset means
+// flowServerSendWindow.
 func (c *Config) h2SendWindow() int64 {
 	switch w := c.GetH2Flow().GetMaxConnectionSendWindow(); {
 	case w < 0:
@@ -55,59 +45,22 @@ func (c *Config) h2SendWindow() int64 {
 	}
 }
 
-// h2ConnWindow is the connection receive window net/http grants for h2: a
-// value outside [65535, 2^31-1], which a proto config can carry, is its
-// default, as in its setDefault.
-func h2ConnWindow(h2 *http.HTTP2Config) int32 {
-	if h2 != nil && h2.MaxReceiveBufferPerConnection >= h2InitWindow && h2.MaxReceiveBufferPerConnection <= h2MaxWindow {
-		return int32(h2.MaxReceiveBufferPerConnection)
-	}
-	return 1 << 20 // Go's default
-}
-
-// h2ReceiveConfig returns the HTTP/2 receive windows this side grants, or nil
-// to keep Go's defaults.
-func (c *Config) h2ReceiveConfig(server bool) *http.HTTP2Config {
-	f := c.GetH2Flow()
-	stream, conn := int(f.GetMaxStreamReceiveWindow()), int(f.GetMaxConnectionReceiveWindow())
-	if server && c.h2FlowOn() {
-		if stream == 0 {
-			stream = flowServerReceiveWindow
-		}
-		if conn == 0 {
-			conn = flowServerReceiveWindow
-		}
-	}
-	if stream == 0 && conn == 0 {
-		return nil
-	}
-	return &http.HTTP2Config{
-		MaxReceiveBufferPerStream:     stream,
-		MaxReceiveBufferPerConnection: conn,
-	}
-}
-
 // serverHTTP2Config returns the HTTP/2 settings of an XHTTP server over TCP,
-// or nil to keep Go's defaults. Upstream's h2Params is the base; a receive
-// window set in h2Flow overrides it, and with the governor on its defaults
-// fill a window still unset. A governed server must not advertise more
-// concurrent streams than the governor tracks, and its stack takes frames no
-// larger than the governor shows.
+// or nil to keep Go's defaults. h2Params is the base; a receive window set in
+// h2Flow overrides it, and with the governor on its defaults fill what is
+// still unset.
 func (c *Config) serverHTTP2Config() (*http.HTTP2Config, error) {
-	var conf *http.HTTP2Config
-	if len(c.H2Params) > 0 {
-		conf = new(http.HTTP2Config)
-		if err := json.Unmarshal(c.H2Params, conf); err != nil {
-			return nil, errors.New("failed to parse h2Params").Base(err)
-		}
+	conf, err := c.parseH2Params()
+	if err != nil {
+		return nil, err
 	}
 	f := c.GetH2Flow()
 	stream, conn := int(f.GetMaxStreamReceiveWindow()), int(f.GetMaxConnectionReceiveWindow())
 	governed := c.h2FlowOn()
-	if conf == nil && stream == 0 && conn == 0 && !governed {
-		return nil, nil
-	}
 	if conf == nil {
+		if stream == 0 && conn == 0 && !governed {
+			return nil, nil
+		}
 		conf = new(http.HTTP2Config)
 	}
 	if stream != 0 {
@@ -117,13 +70,12 @@ func (c *Config) serverHTTP2Config() (*http.HTTP2Config, error) {
 		conf.MaxReceiveBufferPerConnection = conn
 	}
 	if governed {
-		// The governor shows a client 16 KiB whatever is set here, see
-		// capFrameSize: the stack holds to the same, so that it refuses a
-		// larger frame.
-		if set := conf.MaxReadFrameSize; set != 0 && set != h2MinMaxFrameSize {
-			errors.LogWarning(context.Background(), "XHTTP: h2Params MaxReadFrameSize ", set, " is ignored: with h2Flow on it is ", h2MinMaxFrameSize)
+		// The stack keeps a buffer as large as the largest frame it has read
+		// for as long as the connection lives, and an older Go client one of
+		// the size it is told, up to 512 KiB, for every upload.
+		if conf.MaxReadFrameSize == 0 {
+			conf.MaxReadFrameSize = h2MinMaxFrameSize
 		}
-		conf.MaxReadFrameSize = h2MinMaxFrameSize
 		if conf.MaxReceiveBufferPerStream == 0 {
 			conf.MaxReceiveBufferPerStream = flowServerReceiveWindow
 		}
@@ -137,17 +89,9 @@ func (c *Config) serverHTTP2Config() (*http.HTTP2Config, error) {
 	return conf, nil
 }
 
-// newH2Transport returns an HTTP/2 transport that grants the given receive
-// windows. x/net takes them only from a linked net/http transport.
-func newH2Transport(conf *http.HTTP2Config) *http2.Transport {
-	if conf == nil {
-		return &http2.Transport{}
+// warnOutboundH2Flow says once per dialer that h2Flow does nothing here.
+func (c *Config) warnOutboundH2Flow(ctx context.Context) {
+	if c.GetH2Flow() != nil {
+		errors.LogWarning(ctx, `XHTTP: "h2Flow" has no effect on an outbound: set the windows of its downloads in "h2Params"`)
 	}
-	t1 := &http.Transport{HTTP2: conf}
-	t2, err := http2.ConfigureTransports(t1)
-	if err != nil {
-		panic(err)
-	}
-	unlinkH2Transport(t1, t2)
-	return t2
 }

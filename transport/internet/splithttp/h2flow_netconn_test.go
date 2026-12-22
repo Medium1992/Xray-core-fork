@@ -11,7 +11,7 @@ func TestFlowConnNetConn(t *testing.T) {
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
-	fc := newFlowConn(a, flowDefault, flowDefault)
+	fc := newFlowConn(a, flowDefault)
 	if got := fc.NetConn(); got != a {
 		t.Fatalf("NetConn returned %v, want the accepted connection", got)
 	}

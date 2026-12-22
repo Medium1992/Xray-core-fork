@@ -9,23 +9,21 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/core"
 )
 
 // The sniffer tests taken from Jolymmiles/Xray-core call its dispatcher by
 // these names.
 
-// snifferContext supplies the core instance newFakeDNSSniffer requires.
 func snifferContext() context.Context {
-	return context.WithValue(context.Background(), core.XrayKey(1), &core.Instance{})
+	return context.Background()
 }
 
 func newCachedReader(reader buf.TimeoutReader) *cachedReader {
 	return &cachedReader{reader: reader}
 }
 
-func newSniffer(ctx context.Context) Sniffer {
-	return *NewSniffer(ctx)
+func newSniffer(context.Context) Sniffer {
+	return *NewSniffer(nil)
 }
 
 func sniff(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network, s Sniffer) (SniffResult, error) {
@@ -34,7 +32,7 @@ func sniff(ctx context.Context, cReader *cachedReader, metadataOnly bool, networ
 
 // defaultProtocolSniffers are the sniffers NewSniffer starts with, fake DNS
 // aside.
-var defaultProtocolSniffers = NewSniffer(snifferContext()).sniffer
+var defaultProtocolSniffers = NewSniffer(nil).sniffer
 
 func tlsClientHello() []byte {
 	client, server := stdnet.Pipe()
