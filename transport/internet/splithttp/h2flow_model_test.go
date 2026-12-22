@@ -33,6 +33,8 @@ type modelStream struct {
 	pace   int64 // read per round trip, -1 for all there is
 	got    int64
 	ended  bool
+	keep   bool // the server keeps the stream open with nothing to send
+	flight []int64
 }
 
 // flowModel runs a governed connection in round trips: the server sends what
@@ -45,13 +47,18 @@ type flowModel struct {
 	conn    goInflow
 	peak    int64
 	rtt     time.Duration
+	// With pipe set a round is one step of a path pipe steps long, on which a
+	// download gets rate bytes a step.
+	pipe  int
+	rate  int64
+	pings [][]byte
 }
 
 func newFlowModel(t testing.TB, budget int64) *flowModel {
 	m := &flowModel{flowHarness: newFlowHarnessWindow(t, budget), streams: map[uint32]*modelStream{}, next: 1, rtt: 50 * time.Millisecond}
 	m.fromClientRaw(goPreface(flowGoStreamWindow, flowGoConnWindow))
 	m.conn.avail = flowGoConnWindow
-	m.c.requestAccepted()
+	m.c.requestAccepted(false)
 	return m
 }
 
@@ -79,8 +86,16 @@ func (m *flowModel) round() {
 	got := m.fromServer(func(fr *http2.Framer) {
 		for id, s := range m.streams {
 			n := min(s.left, s.window)
+			if m.pipe > 0 {
+				n = min(n, m.rate)
+			}
 			writeDataSplit(fr, id, int(n))
-			s.left, s.window, s.unread = s.left-n, s.window-n, s.unread+n
+			s.left, s.window = s.left-n, s.window-n
+			s.flight = append(s.flight, n)
+			if len(s.flight) > m.pipe {
+				s.unread += s.flight[0]
+				s.flight = s.flight[1:]
+			}
 			s.in.avail -= n
 			m.conn.avail -= n
 			if s.in.avail < 0 {
@@ -89,7 +104,7 @@ func (m *flowModel) round() {
 			if s.window > s.in.avail {
 				m.t.Fatalf("stream %d: the stack may send %d, the client granted %d", id, s.window, s.in.avail)
 			}
-			if s.left == 0 && !s.ended {
+			if s.left == 0 && !s.ended && !s.keep {
 				s.ended = true
 				fr.WriteData(id, true, nil)
 			}
@@ -104,6 +119,11 @@ func (m *flowModel) round() {
 		if p, ok := f.(*http2.PingFrame); ok {
 			acks = append(acks, frames(func(fr *http2.Framer) { fr.WritePing(true, p.Data) })...)
 		}
+	}
+	m.pings = append(m.pings, acks)
+	acks = nil
+	if len(m.pings) > m.pipe {
+		acks, m.pings = m.pings[0], m.pings[1:]
 	}
 	var unread int64
 	for _, s := range m.streams {
@@ -248,15 +268,11 @@ func TestFlowIdleDownloadsLeaveTheBudget(t *testing.T) {
 		m := newFlowModel(t, testBudget)
 		for range 20 {
 			s := m.open(40<<20, -1)
-			for s.left > 1000 {
-				m.round()
-				s.left = max(s.left, 1000) // the server keeps the stream open
-				if s.got > 30<<20 {
-					s.left = 0
-					s.ended = true // no END_STREAM goes out
-				}
+			s.keep = true
+			m.rounds(30)
+			if s.left > 0 {
+				t.Fatalf("%d MiB of 40 left", s.left>>20)
 			}
-			m.rounds(3)
 		}
 		s := m.open(1<<40, -1)
 		m.rounds(50)
@@ -290,6 +306,32 @@ func TestFlowClientWithoutConnectionCredit(t *testing.T) {
 		m.rounds(100)
 		if s.got < 90*testBudget {
 			t.Fatalf("got %d MiB in 100 round trips", s.got>>20)
+		}
+	})
+}
+
+// Connections that idled after a large download send again all at once and
+// nobody reads: little is left of the window they needed before.
+func TestFlowWokenDownloadsHoldLittle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newFlowModel(t, testBudget)
+		m.rtt, m.pipe, m.rate = 5*time.Millisecond, 10, 512<<10
+		var all []*modelStream
+		for range 12 {
+			s := m.open(1<<40, -1)
+			m.rounds(200)
+			s.left, s.keep = 0, true
+			m.rounds(100)
+			all = append(all, s)
+		}
+		m.peak = 0
+		for _, s := range all {
+			s.pace, s.left = 0, 1<<30
+		}
+		m.rounds(100)
+		t.Logf("%.1f MiB held", float64(m.peak)/(1<<20))
+		if limit := int64(12*3/2*flowStartWindow + testBudget); m.peak > limit {
+			t.Fatalf("12 woken downloads left %d with the client, more than %d", m.peak, limit)
 		}
 	})
 }

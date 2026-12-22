@@ -148,7 +148,7 @@ func (h *flowHarness) start() {
 	h.fromClientRaw(goPreface(flowGoStreamWindow, flowGoConnWindow))
 	h.fromServer(func(fr *http2.Framer) { fr.WriteSettings(); fr.WriteSettingsAck() })
 	h.openRequest(1)
-	h.c.requestAccepted()
+	h.c.requestAccepted(false)
 }
 
 // credits adds up the WINDOW_UPDATEs in b by stream.
@@ -189,7 +189,7 @@ func TestFlowLeavesOtherClientsAlone(t *testing.T) {
 			if got := h.fromClientRaw(client); !bytes.Equal(got, client) {
 				t.Fatalf("the server got %d bytes that differ from the client's %d", len(got), len(client))
 			}
-			h.c.requestAccepted()
+			h.c.requestAccepted(false)
 			server := frames(func(fr *http2.Framer) {
 				fr.WriteSettings()
 				writeDataSplit(fr, 1, 100<<10)
@@ -216,7 +216,7 @@ func TestFlowOtherConnectionWindowIsNotHeld(t *testing.T) {
 			t.Fatalf("stream %d: the server may send %d, the client granted %d", id, got, flowGoStreamWindow)
 		}
 	}
-	h.c.requestAccepted()
+	h.c.requestAccepted(false)
 	data := frames(func(fr *http2.Framer) { writeDataSplit(fr, 1, 100<<10) })
 	if got := h.fromServer(func(fr *http2.Framer) { writeDataSplit(fr, 1, 100<<10) }); !bytes.Equal(got, data) {
 		t.Fatal("the governor added to what the server sent")
@@ -224,6 +224,22 @@ func TestFlowOtherConnectionWindowIsNotHeld(t *testing.T) {
 	got := credits(t, h.fromClient(func(fr *http2.Framer) { fr.WriteWindowUpdate(1, 5000) }))
 	if got[1] != 5000 {
 		t.Fatalf("5000 bytes of credit reached the server as %d", got[1])
+	}
+}
+
+// A Go proxy that carries many users on one connection is not held to one
+// client's budget: once a request says so, all of its credit goes on.
+func TestFlowProxyIsNotHeld(t *testing.T) {
+	h := newFlowHarnessWindow(t, flowServerSendWindow)
+	h.start()
+	h.c.requestAccepted(true)
+	if got := flowShown + credits(t, h.openRequest(3))[3]; got != flowGoStreamWindow {
+		t.Fatalf("a new stream may take %d", got)
+	}
+	h.fromServer(func(fr *http2.Framer) { writeDataSplit(fr, 1, 8<<10) })
+	h.fromClient(func(fr *http2.Framer) { fr.WriteWindowUpdate(1, 8<<10) })
+	if got := h.c.window(h.c.streams[1]); got != flowGoStreamWindow {
+		t.Fatalf("a stream opened before may take %d after its next credit", got)
 	}
 }
 
@@ -237,7 +253,7 @@ func TestFlowPingsOnlyAfterAnAcceptedRequest(t *testing.T) {
 	if got := h.fromServer(answer); !bytes.Equal(got, frames(answer)) {
 		t.Fatal("something was added before a request was accepted")
 	}
-	h.c.requestAccepted()
+	h.c.requestAccepted(false)
 	rest, ok := bytes.CutPrefix(h.fromServer(answer), frames(answer))
 	f, err := http2.NewFramer(nil, bytes.NewReader(rest)).ReadFrame()
 	ping, isPing := f.(*http2.PingFrame)
@@ -385,7 +401,7 @@ func FuzzFlowConn(f *testing.F) {
 		if len(cuts) > 0 && cuts[0]%2 == 0 {
 			h.fromClientRaw(goPreface(flowGoStreamWindow, flowGoConnWindow))
 			h.openRequest(1)
-			h.c.requestAccepted()
+			h.c.requestAccepted(false)
 		}
 		var sent []byte
 		for i, n := range cuts {

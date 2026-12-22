@@ -24,10 +24,10 @@ const (
 )
 
 // edition follows the version number in the version statement. A release
-// build sets it to the release it is, such as "-mux-ka-11", with
+// build sets it to the release it is, such as "-h2Flow-1", with
 // -ldflags "-X github.com/xtls/xray-core/core.edition=...", so that a node
 // shows which release it runs.
-var edition = "-mux-ka"
+var edition = "-h2Flow"
 
 var (
 	build    = "Custom"

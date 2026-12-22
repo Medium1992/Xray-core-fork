@@ -156,7 +156,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 	obfsPaddingAccepted := h.config.XPaddingObfsMode && paddingValue != ""
 
 	if fc, ok := request.Context().Value(flowConnKey{}).(*flowConn); ok {
-		fc.requestAccepted()
+		fc.requestAccepted(request.Header.Get("X-Forwarded-For") != "")
 	}
 
 	sessionId, seqStr := h.config.ExtractMetaFromRequest(request, h.path)

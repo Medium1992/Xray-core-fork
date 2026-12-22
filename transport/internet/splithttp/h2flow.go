@@ -89,6 +89,8 @@ const (
 	// flowQuietMin is the least time without data or credit after which a
 	// download counts as quiet, see settle.
 	flowQuietMin = 200 * time.Millisecond
+	// flowUnused is how long a server that has data leaves window unused.
+	flowUnused = 5 * time.Millisecond
 
 	flowUndecided = 0
 	flowH2        = 1
@@ -597,8 +599,9 @@ type flowConn struct {
 	streams map[uint32]*flowStream
 	opened  []uint32
 	// decided says the client's first request came, and with it whether its
-	// windows are a Go client's; free that they are not though its first
-	// SETTINGS had Go's stream window: all of its credit then goes on.
+	// windows are a Go client's; free that all of its credit goes on: its
+	// first SETTINGS had Go's stream window, but it is no Go client or a proxy
+	// for others, see requestAccepted.
 	decided, free bool
 	closed        bool
 	broken        bool
@@ -1137,8 +1140,8 @@ func (c *flowConn) forward(s *flowStream, n int64) {
 // while out of the budget, at most once in that while: their readers stopped,
 // or they have nothing to send. What the first hold counts against the limit
 // as unread data. The window of the second counts for nothing until they send
-// again: a proxied connection that idles keeps the window it needed when it
-// did not, and a few of them would otherwise leave the others none.
+// again: many proxied connections idle, and a few of them would otherwise
+// leave the others none.
 func (c *flowConn) settle(now time.Time) {
 	quiet := max(4*c.currentRTT(), flowQuietMin)
 	if now.Sub(c.settledAt) < quiet {
@@ -1196,13 +1199,12 @@ func (c *flowConn) credit(s *flowStream) int64 {
 	if c.free {
 		return min(rel, h2MaxWindow)
 	}
-	limit := int64(s.down.cap)
-	if s.sent == 0 {
-		// Which of the streams a client opens together brings the data shows
-		// only once it does: none takes the whole budget before that.
-		limit = min(limit, c.start())
+	rel = min(rel, int64(s.down.cap)-held)
+	if c.fedNow().Sub(s.freeAt) >= flowUnused {
+		// It has yet to send, or has nothing to: the window it needed before
+		// would let it fill the client past the limit once it does.
+		rel = min(rel, c.start()-c.window(s))
 	}
-	rel = min(rel, limit-held)
 	if rel <= 0 || c.sendWindow == 0 {
 		return rel
 	}
@@ -1219,10 +1221,10 @@ func (c *flowConn) credit(s *flowStream) int64 {
 
 // appendCredit hands the server what credit allows on s.
 func (c *flowConn) appendCredit(out []byte, id uint32, s *flowStream) []byte {
+	if s.sent > 0 && c.window(s) < flowShown {
+		s.freeAt = c.fedNow()
+	}
 	if n := c.credit(s); n > 0 {
-		if c.window(s) <= flowShown {
-			s.freeAt = c.fedNow()
-		}
 		c.forward(s, n)
 		out = append(out, 0, 0, 4, h2WindowUpdate, 0)
 		out = binary.BigEndian.AppendUint32(out, id)
@@ -1273,7 +1275,18 @@ func (c *flowConn) sampleRTT(now time.Time, sample time.Duration) {
 // requestAccepted notes that a request passed the XHTTP handler's checks. Until
 // then the governor sends no PING: a client that has not reached the handler,
 // such as a probe on plain TLS, sees nothing a stock server would not send.
-func (c *flowConn) requestAccepted() {
+//
+// forwarded says that an HTTP proxy passed the request on. One written in Go,
+// as Caddy, Traefik and cloudflared are, announces a Go client's windows and
+// carries many users on one connection: a budget is for the memory of one
+// client, and here one user's stopped downloads would take that of all. Its
+// credit goes on as it comes from then on.
+func (c *flowConn) requestAccepted(forwarded bool) {
+	if forwarded && c.mode.Load() == flowH2 {
+		c.mu.Lock()
+		c.free = true
+		c.mu.Unlock()
+	}
 	c.accepted.Store(true)
 }
 
@@ -1392,7 +1405,7 @@ func (r *flowReader) frame(f h2Frame) {
 	case h2Headers:
 		if !c.decided {
 			c.decided = true
-			c.free = c.connHigh != flowGoConnWindow
+			c.free = c.free || c.connHigh != flowGoConnWindow
 		}
 		s := c.stream(f.stream)
 		if s == nil && f.stream%2 == 1 && !(c.goneAway && f.stream > c.goAwayLast) {

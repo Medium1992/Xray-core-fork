@@ -64,7 +64,7 @@ func serveFlow(t *testing.T, secure bool) (*keepConns, *http.Client) {
 	srv.Protocols.SetHTTP2(true)
 	srv.Protocols.SetUnencryptedHTTP2(true)
 	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.Context().Value(flowConnKey{}).(*flowConn).requestAccepted()
+		r.Context().Value(flowConnKey{}).(*flowConn).requestAccepted(false)
 		seed, _ := strconv.Atoi(r.URL.RawQuery)
 		buf := make([]byte, 20000)
 		if r.Method == http.MethodPost {
